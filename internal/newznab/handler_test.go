@@ -192,11 +192,28 @@ func TestHealthzIncludesGrabsAndRSSTelemetry(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("invalid healthz JSON: %v", err)
 	}
+	if payload["status"] != "ok" || payload["ready"] != true {
+		t.Fatalf("expected ok/ready=true in /healthz, got %+v", payload)
+	}
 	if _, ok := payload["grabs"].(map[string]any); !ok {
 		t.Fatalf("expected grabs object in /healthz, got %+v", payload)
 	}
 	rssMap, ok := payload["rss"].(map[string]any)
 	if !ok || rssMap["radarrCount"] != float64(42) || rssMap["sonarrCount"] != float64(17) {
 		t.Fatalf("expected rss object in /healthz, got %+v", payload)
+	}
+
+	h.SetReady(false)
+	rrStart := httptest.NewRecorder()
+	h.ServeHealth(rrStart, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rrStart.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 while starting, got %d", rrStart.Code)
+	}
+	var startPayload map[string]any
+	if err := json.Unmarshal(rrStart.Body.Bytes(), &startPayload); err != nil {
+		t.Fatalf("invalid starting healthz JSON: %v", err)
+	}
+	if startPayload["status"] != "starting" || startPayload["ready"] != false {
+		t.Fatalf("expected starting/ready=false, got %+v", startPayload)
 	}
 }

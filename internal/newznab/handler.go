@@ -71,11 +71,24 @@ func (h *Handler) Register(mux *http.ServeMux) {
 // ServeHealth returns a lightweight JSON health response.
 func (h *Handler) ServeHealth(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	ready := h.ready.Load()
+	flushErr := h.store.LastFlushError()
+
+	status := "ok"
+	code := http.StatusOK
 	resp := map[string]any{
-		"status": "ok",
+		"status": status,
+		"ready":  ready,
 		"tokens": h.store.Count(),
 		"radarr": h.radarr != nil,
 		"sonarr": h.sonarr != nil,
+	}
+	if !ready {
+		resp["status"] = "starting"
+		code = http.StatusServiceUnavailable
+	} else if flushErr != nil {
+		resp["status"] = "degraded"
+		resp["storeError"] = "persistence flush failed"
 	}
 	if h.grabber != nil {
 		resp["grabs"] = h.grabber.Stats()
@@ -83,6 +96,7 @@ func (h *Handler) ServeHealth(w http.ResponseWriter, _ *http.Request) {
 	if fn, ok := h.rssStats.Load().(func() any); ok && fn != nil {
 		resp["rss"] = fn()
 	}
+	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(resp)
 }
 

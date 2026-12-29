@@ -724,6 +724,58 @@ func (c *Client) DefaultQualityProfileID(ctx context.Context) (int, error) {
 	return profiles[0].ID, nil
 }
 
+// WaitForReady polls /api/v3/system/status until the Arr instance responds
+// with 2xx, an auth error (401/403) occurs, ctx is canceled, or timeout elapses.
+func (c *Client) WaitForReady(ctx context.Context, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	backoffs := []time.Duration{
+		500 * time.Millisecond,
+		1 * time.Second,
+		2 * time.Second,
+		3 * time.Second,
+		5 * time.Second,
+	}
+	attempt := 0
+	var lastErr error
+	for {
+		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := c.doJSON(attemptCtx, http.MethodGet, "/api/v3/system/status", nil, nil)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		var he *HTTPError
+		if errors.As(err, &he) && (he.StatusCode == http.StatusUnauthorized || he.StatusCode == http.StatusForbidden) {
+			return fmt.Errorf("%s auth check failed: %w", c.kind, err)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		lastErr = err
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("%s not ready after %s: %w", c.kind, timeout, lastErr)
+		}
+		wait := backoffs[len(backoffs)-1]
+		if attempt < len(backoffs) {
+			wait = backoffs[attempt]
+		}
+		if wait > remaining {
+			wait = remaining
+		}
+		attempt++
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+}
+
 // BootstrapProxyArr configures a dedicated proxy Arr instance so fresh stacks
 // work without manual UI clicks: ensures ProxyRootFolder exists, disables
 // Arr's duplicate RSS sync scheduler (rssSyncInterval=0), and allows all

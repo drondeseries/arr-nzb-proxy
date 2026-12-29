@@ -488,3 +488,45 @@ func TestBootstrapProxyArrNoOpWhenAlreadyConfigured(t *testing.T) {
 		t.Fatalf("expected zero write calls when already configured, got %d", writes)
 	}
 }
+
+func TestWaitForReadyRetriesAndFailsFastOnAuth(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v3/system/status" {
+			http.NotFound(w, r)
+			return
+		}
+		if attempts.Add(1) < 3 {
+			http.Error(w, "starting", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"version": "5.0"})
+	}))
+	defer srv.Close()
+
+	global := config.Defaults()
+	global.ProxyAPIKey = "k"
+	c := NewClient(KindRadarr, config.ArrConfig{URL: srv.URL, APIKey: "rk"}, global)
+	if err := c.WaitForReady(context.Background(), 10*time.Second); err != nil {
+		t.Fatalf("expected WaitForReady to succeed after retries, got %v", err)
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("expected 3 attempts, got %d", attempts.Load())
+	}
+
+	var authAttempts atomic.Int32
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authAttempts.Add(1)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer authSrv.Close()
+
+	bad := NewClient(KindSonarr, config.ArrConfig{URL: authSrv.URL, APIKey: "bad"}, global)
+	start := time.Now()
+	if err := bad.WaitForReady(context.Background(), 10*time.Second); err == nil {
+		t.Fatalf("expected WaitForReady to fail on HTTP 401")
+	}
+	if authAttempts.Load() != 1 || time.Since(start) > 2*time.Second {
+		t.Fatalf("expected immediate fail on 401, got attempts=%d elapsed=%v", authAttempts.Load(), time.Since(start))
+	}
+}

@@ -77,7 +77,8 @@ services:
       GRAB_MODE: "sab"
       NZB_FOLDER: "/nzb-blackhole"
       BLACKHOLE_DELETE_AFTER_CAPTURE: "true"
-      SAVE_NZBS_TO_FOLDER: "true"
+      # Set "true" only if you want a permanent archive copy of every grabbed .nzb
+      SAVE_NZBS_TO_FOLDER: "false"
       SAB_CATEGORY: "arr-nzb-proxy"
       GRAB_TIMEOUT: "25s"
       NZB_CACHE_TTL: "6h"

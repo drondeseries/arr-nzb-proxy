@@ -21,4 +21,7 @@ USER proxy
 VOLUME ["/data", "/nzb-blackhole"]
 EXPOSE 8090
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD sh -c 'PORT="${LISTEN_ADDR##*:}"; wget -qO- "http://127.0.0.1:${PORT:-8090}/healthz" >/dev/null 2>&1 || exit 1'
+
 ENTRYPOINT ["/usr/local/bin/arr-nzb-proxy"]

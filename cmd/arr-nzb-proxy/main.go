@@ -101,6 +101,11 @@ func main() {
 	}
 
 	if radarrClient != nil {
+		if err := radarrClient.WaitForReady(ctx, 60*time.Second); err != nil {
+			log.Warn("radarr readiness wait failed", "err", err)
+		} else {
+			log.Info("radarr is ready")
+		}
 		if cfg.AutoConfigureProxyArr {
 			if err := radarrClient.BootstrapProxyArr(ctx); err != nil {
 				log.Warn("radarr proxy bootstrap failed", "err", err)
@@ -127,6 +132,11 @@ func main() {
 	}
 
 	if sonarrClient != nil {
+		if err := sonarrClient.WaitForReady(ctx, 60*time.Second); err != nil {
+			log.Warn("sonarr readiness wait failed", "err", err)
+		} else {
+			log.Info("sonarr is ready")
+		}
 		if cfg.AutoConfigureProxyArr {
 			if err := sonarrClient.BootstrapProxyArr(ctx); err != nil {
 				log.Warn("sonarr proxy bootstrap failed", "err", err)

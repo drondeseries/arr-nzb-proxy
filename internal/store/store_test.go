@@ -193,3 +193,30 @@ func TestWALReplayTruncatedTailAndCompaction(t *testing.T) {
 		t.Fatalf("expected proxyAddedItems[radarr:77] retained after WAL replay and compaction")
 	}
 }
+
+func TestListRSSOrderCacheInvalidationAndPagination(t *testing.T) {
+	st, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().UTC().Truncate(time.Second)
+	st.Put(ReleaseToken{Source: SourceRadarr, GUID: "1", IndexerID: 1, Title: "First", Category: 2000, PubDate: base})
+	st.Put(ReleaseToken{Source: SourceRadarr, GUID: "2", IndexerID: 1, Title: "Second", Category: 2000, PubDate: base.Add(time.Minute)})
+	st.Put(ReleaseToken{Source: SourceRadarr, GUID: "3", IndexerID: 1, Title: "Third", Category: 2000, PubDate: base.Add(2 * time.Minute)})
+
+	page1, total := st.ListRSS([]int{2000}, 0, 2)
+	if total != 3 || len(page1) != 2 || page1[0].Title != "Third" || page1[1].Title != "Second" {
+		t.Fatalf("unexpected page1: total=%d items=%+v", total, page1)
+	}
+	page2, total := st.ListRSS([]int{2000}, 2, 2)
+	if total != 3 || len(page2) != 1 || page2[0].Title != "First" {
+		t.Fatalf("unexpected page2: total=%d items=%+v", total, page2)
+	}
+
+	// Inserting a newer item must invalidate the cached sort order.
+	st.Put(ReleaseToken{Source: SourceRadarr, GUID: "4", IndexerID: 1, Title: "Newest", Category: 2000, PubDate: base.Add(3 * time.Minute)})
+	pageNew, total := st.ListRSS([]int{2000}, 0, 1)
+	if total != 4 || len(pageNew) != 1 || pageNew[0].Title != "Newest" {
+		t.Fatalf("expected Newest first after cache invalidation, got total=%d items=%+v", total, pageNew)
+	}
+}

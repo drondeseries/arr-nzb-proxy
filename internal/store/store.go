@@ -118,6 +118,7 @@ type Store struct {
 	now             func() time.Time
 	tokens          map[string]ReleaseToken
 	proxyAddedItems map[string]time.Time
+	rssOrder        []string
 	pendingWAL      []walEntry
 
 	flushMu      sync.Mutex
@@ -305,6 +306,7 @@ func (s *Store) Put(tok ReleaseToken) ReleaseToken {
 	}
 	tokCopy := tok
 	s.tokens[tok.Token] = tok
+	s.rssOrder = nil
 	s.pendingWAL = append(s.pendingWAL, walEntry{Op: "put", Token: &tokCopy})
 	s.pruneLocked()
 	s.mu.Unlock()
@@ -372,6 +374,7 @@ func (s *Store) PutMany(items []ReleaseToken) []ReleaseToken {
 		}
 		tokCopy := tok
 		s.tokens[tok.Token] = tok
+		s.rssOrder = nil
 		s.pendingWAL = append(s.pendingWAL, walEntry{Op: "put", Token: &tokCopy})
 		out[i] = tok
 	}
@@ -400,6 +403,7 @@ func (s *Store) Count() int {
 
 // ListRSS returns stored releases newest-first filtered by Newznab categories.
 // Parent categories (e.g. 2000, 5000) match their full x000..x999 range.
+// A cached key-order index keeps pagination fast at 100k-200k stored tokens.
 func (s *Store) ListRSS(categories []int, offset, limit int) (items []ReleaseToken, total int) {
 	if offset < 0 {
 		offset = 0
@@ -407,35 +411,67 @@ func (s *Store) ListRSS(categories []int, offset, limit int) (items []ReleaseTok
 	if limit <= 0 {
 		limit = 100
 	}
+	end := offset + limit
+
 	s.mu.RLock()
-	all := make([]ReleaseToken, 0, len(s.tokens))
-	for _, tok := range s.tokens {
+	order := s.rssOrder
+	if order == nil {
+		s.mu.RUnlock()
+		s.mu.Lock()
+		if s.rssOrder == nil {
+			s.buildRSSOrderLocked()
+		}
+		order = s.rssOrder
+		s.mu.Unlock()
+		s.mu.RLock()
+	}
+
+	items = make([]ReleaseToken, 0, min(limit, len(order)))
+	for _, key := range order {
+		tok, ok := s.tokens[key]
+		if !ok {
+			continue
+		}
 		if len(categories) > 0 && !categoryMatchesAny(tok.Category, categories) {
 			continue
 		}
-		all = append(all, tok)
+		if total >= offset && total < end {
+			items = append(items, tok)
+		}
+		total++
 	}
 	s.mu.RUnlock()
 
-	sort.Slice(all, func(i, j int) bool {
-		if !all[i].PubDate.Equal(all[j].PubDate) {
-			return all[i].PubDate.After(all[j].PubDate)
-		}
-		if !all[i].SeenAt.Equal(all[j].SeenAt) {
-			return all[i].SeenAt.After(all[j].SeenAt)
-		}
-		return all[i].Token < all[j].Token
-	})
-
-	total = len(all)
-	if offset >= total {
+	if len(items) == 0 {
 		return nil, total
 	}
-	end := offset + limit
-	if end > total {
-		end = total
+	return items, total
+}
+
+func (s *Store) buildRSSOrderLocked() {
+	type rssKey struct {
+		key     string
+		pubDate time.Time
+		seenAt  time.Time
 	}
-	return all[offset:end], total
+	keys := make([]rssKey, 0, len(s.tokens))
+	for k, tok := range s.tokens {
+		keys = append(keys, rssKey{key: k, pubDate: tok.PubDate, seenAt: tok.SeenAt})
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if !keys[i].pubDate.Equal(keys[j].pubDate) {
+			return keys[i].pubDate.After(keys[j].pubDate)
+		}
+		if !keys[i].seenAt.Equal(keys[j].seenAt) {
+			return keys[i].seenAt.After(keys[j].seenAt)
+		}
+		return keys[i].key < keys[j].key
+	})
+	order := make([]string, len(keys))
+	for i := range keys {
+		order[i] = keys[i].key
+	}
+	s.rssOrder = order
 }
 
 func categoryMatchesAny(itemCat int, wanted []int) bool {
@@ -517,11 +553,13 @@ func (s *Store) ExpiredProxyAdded(source string, ttl time.Duration) []int {
 }
 
 func (s *Store) pruneLocked() {
+	deleted := false
 	if s.maxAge > 0 {
 		cutoff := s.now().UTC().Add(-s.maxAge)
 		for k, tok := range s.tokens {
 			if tok.SeenAt.Before(cutoff) {
 				delete(s.tokens, k)
+				deleted = true
 			}
 		}
 	}
@@ -544,6 +582,12 @@ func (s *Store) pruneLocked() {
 		for i := 0; i < drop; i++ {
 			delete(s.tokens, entries[i].key)
 		}
+		if drop > 0 {
+			deleted = true
+		}
+	}
+	if deleted {
+		s.rssOrder = nil
 	}
 }
 
