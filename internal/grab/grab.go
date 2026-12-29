@@ -1,0 +1,798 @@
+package grab
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/drondeseries/arr-nzb-proxy/internal/arr"
+	"github.com/drondeseries/arr-nzb-proxy/internal/config"
+	"github.com/drondeseries/arr-nzb-proxy/internal/store"
+)
+
+const (
+	// MaxNZBBytes caps accepted NZB payloads at 50 MiB (matches Ether's limit).
+	MaxNZBBytes = 50 << 20
+	// MaxNZBCacheBytes caps in-memory retained NZB bytes to prevent unbounded RAM use.
+	MaxNZBCacheBytes = 128 << 20
+)
+
+// ErrNotFound indicates the requested token does not exist in the store.
+var ErrNotFound = errors.New("release token not found")
+
+type cacheEntry struct {
+	data      []byte
+	filename  string
+	expiresAt time.Time
+	lastUsed  time.Time
+}
+
+type inflightCall struct {
+	done     chan struct{}
+	data     []byte
+	filename string
+	err      error
+}
+
+type waiter struct {
+	id        string
+	wantTitle string
+	normTitle string
+	ch        chan capturedNZB
+	deliverMu sync.Mutex
+	delivered bool
+}
+
+type capturedNZB struct {
+	data     []byte
+	filename string
+}
+
+// Coordinator manages NZB grabs through Sonarr/Radarr, deduplicating
+// concurrent requests, caching recent payloads with a byte budget, and
+// capturing NZBs from either the built-in SABnzbd receiver or the Usenet
+// Blackhole folder.
+type Coordinator struct {
+	cfg    config.Config
+	radarr *arr.Client
+	sonarr *arr.Client
+	store  *store.Store
+	log    *slog.Logger
+
+	cacheMu    sync.RWMutex
+	cache      map[string]cacheEntry
+	cacheBytes int64
+
+	inflightMu sync.Mutex
+	inflight   map[string]*inflightCall
+
+	// Single context-aware grab slot serializes Arr grabs so overlapping
+	// blackhole captures across Radarr/Sonarr cannot cross-capture files.
+	grabSlot chan struct{}
+
+	waiterMu sync.Mutex
+	waiters  []*waiter
+}
+
+// NewCoordinator creates a grab coordinator.
+func NewCoordinator(cfg config.Config, radarr, sonarr *arr.Client, st *store.Store, log *slog.Logger) *Coordinator {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Coordinator{
+		cfg:      cfg,
+		radarr:   radarr,
+		sonarr:   sonarr,
+		store:    st,
+		log:      log,
+		cache:    make(map[string]cacheEntry),
+		inflight: make(map[string]*inflightCall),
+		grabSlot: make(chan struct{}, 1),
+	}
+}
+
+// FetchNZB resolves token, grabs it via Sonarr/Radarr if not cached, and returns valid NZB XML bytes.
+func (c *Coordinator) FetchNZB(ctx context.Context, token string) ([]byte, string, error) {
+	tok, ok := c.store.Get(token)
+	if !ok {
+		return nil, "", ErrNotFound
+	}
+
+	if data, name, hit := c.getCached(token); hit {
+		return data, name, nil
+	}
+
+	// Coalesce concurrent requests for the same token.
+	c.inflightMu.Lock()
+	if call, exists := c.inflight[token]; exists {
+		c.inflightMu.Unlock()
+		select {
+		case <-call.done:
+			return call.data, call.filename, call.err
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
+	}
+	call := &inflightCall{done: make(chan struct{})}
+	c.inflight[token] = call
+	c.inflightMu.Unlock()
+
+	defer func() {
+		c.inflightMu.Lock()
+		delete(c.inflight, token)
+		close(call.done)
+		c.inflightMu.Unlock()
+	}()
+
+	data, name, err := c.performGrab(ctx, tok)
+	if err != nil {
+		call.err = err
+		return nil, "", err
+	}
+	call.data = data
+	call.filename = name
+	c.putCached(token, data, name)
+	return data, name, nil
+}
+
+func (c *Coordinator) performGrab(ctx context.Context, tok store.ReleaseToken) ([]byte, string, error) {
+	var client *arr.Client
+	switch tok.Source {
+	case store.SourceRadarr:
+		client = c.radarr
+	case store.SourceSonarr:
+		client = c.sonarr
+	default:
+		return nil, "", fmt.Errorf("unsupported release source %q", tok.Source)
+	}
+	if client == nil {
+		return nil, "", fmt.Errorf("%s is not configured", tok.Source)
+	}
+
+	// Establish the deadline before waiting for the grab slot so queued
+	// requests cannot pile up for multiples of GRAB_TIMEOUT.
+	grabCtx, cancel := context.WithTimeout(ctx, c.cfg.GrabTimeout)
+	defer cancel()
+
+	select {
+	case c.grabSlot <- struct{}{}:
+		defer func() { <-c.grabSlot }()
+	case <-grabCtx.Done():
+		return nil, "", fmt.Errorf("timed out waiting for grab slot for %q: %w", tok.Title, grabCtx.Err())
+	}
+
+	// Register SAB waiter when SAB receiver is enabled.
+	var w *waiter
+	if c.sabEnabled() {
+		w = c.addWaiter(tok.Title)
+		defer c.removeWaiter(w)
+	}
+
+	// Snapshot blackhole folder before triggering Arr grab. Fail closed if
+	// blackhole is the only capture path and the snapshot cannot be read.
+	var bhSnap map[string]fileMeta
+	useBlackhole := c.blackholeEnabled()
+	if useBlackhole {
+		var err error
+		bhSnap, err = snapshotNZBDir(c.cfg.NZBFolder)
+		if err != nil {
+			if !c.sabEnabled() {
+				return nil, "", fmt.Errorf("blackhole snapshot failed for %q: %w", c.cfg.NZBFolder, err)
+			}
+			c.log.Warn("blackhole snapshot failed; disabling blackhole capture for this grab", "dir", c.cfg.NZBFolder, "err", err)
+			useBlackhole = false
+		}
+	}
+
+	// Resolve history-only items via a fresh interactive search before grabbing.
+	if tok.HistoryOnly || tok.GUID == "" {
+		refreshed, err := c.refreshRelease(grabCtx, client, tok)
+		if err != nil {
+			return nil, "", fmt.Errorf("resolve history release %q: %w", tok.Title, err)
+		}
+		tok = refreshed
+		c.store.Put(tok)
+	} else if tok.ArrItemID <= 0 {
+		// Fast path for live RSS releases already cached in Arr: ensure the
+		// movie/series/episode exists first so POST /api/v3/release can grab
+		// directly with target IDs without triggering an indexer re-search.
+		if ensured, ensureErr := c.ensureArrItem(grabCtx, client, tok); ensureErr != nil {
+			c.log.Debug("pre-grab ensureArrItem skipped", "source", tok.Source, "title", tok.Title, "err", ensureErr)
+		} else if ensured.ArrItemID > 0 {
+			tok = ensured
+			c.store.Put(tok)
+		}
+	}
+
+	if err := client.GrabReleaseWithTarget(grabCtx, tok.GUID, tok.IndexerID, grabTarget(tok)); err != nil {
+		// Retry ONLY when Arr confirms its release cache missed.
+		if !arr.IsStaleReleaseError(err) {
+			return nil, "", err
+		}
+
+		// Try #2: fast saved downloadUrl push via Arr /api/v3/release/push (zero indexer re-search).
+		if tok.DownloadURL != "" {
+			if ensured, ensureErr := c.ensureArrItem(grabCtx, client, tok); ensureErr == nil && ensured.ArrItemID > 0 {
+				tok = ensured
+				c.store.Put(tok)
+			}
+			pushErr := c.withTemporaryMonitor(grabCtx, client, tok, func() error {
+				return client.PushRelease(grabCtx, tok.Title, tok.DownloadURL, tok.PubDate, tok.IndexerID, tok.IndexerName, tok.Size)
+			})
+			if pushErr == nil {
+				c.log.Info("arr release grabbed via saved downloadUrl push", "source", tok.Source, "title", tok.Title)
+				return c.awaitCapture(grabCtx, w, useBlackhole, bhSnap, tok.Title)
+			}
+			c.log.Info("saved downloadUrl push fell back to refresh", "source", tok.Source, "title", tok.Title, "err", pushErr)
+		}
+
+		// Try #3: fall back to fresh interactive search in Arr.
+		c.log.Info("arr release cache missed; refreshing release",
+			"source", tok.Source, "title", tok.Title, "err", err)
+		refreshed, refreshErr := c.refreshRelease(grabCtx, client, tok)
+		if refreshErr != nil {
+			return nil, "", fmt.Errorf("%w (refresh failed: %v)", err, refreshErr)
+		}
+		if retryErr := client.GrabReleaseWithTarget(grabCtx, refreshed.GUID, refreshed.IndexerID, grabTarget(refreshed)); retryErr != nil {
+			return nil, "", retryErr
+		}
+		tok = refreshed
+		c.store.Put(tok)
+	}
+
+	return c.awaitCapture(grabCtx, w, useBlackhole, bhSnap, tok.Title)
+}
+
+func (c *Coordinator) awaitCapture(ctx context.Context, w *waiter, useBlackhole bool, bhSnap map[string]fileMeta, title string) ([]byte, string, error) {
+	var sabCh <-chan capturedNZB
+	if w != nil {
+		sabCh = w.ch
+	}
+
+	var bhTicker *time.Ticker
+	var bhCh <-chan time.Time
+	tracker := newStabilityTracker()
+	if useBlackhole && c.cfg.NZBFolder != "" {
+		bhTicker = time.NewTicker(100 * time.Millisecond)
+		defer bhTicker.Stop()
+		bhCh = bhTicker.C
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, "", fmt.Errorf("timed out waiting for NZB for %q: %w", title, ctx.Err())
+		case got := <-sabCh:
+			name := safeNZBFilename(got.filename, title)
+			return got.data, name, nil
+		case <-bhCh:
+			data, path, ok := pollBlackholeOnce(c.cfg.NZBFolder, bhSnap, tracker, title)
+			if !ok {
+				continue
+			}
+			c.cleanupBlackholeFile(path)
+			return data, safeNZBFilename(filepath.Base(path), title), nil
+		}
+	}
+}
+
+// withTemporaryMonitor briefly sets monitored=true on a strictly proxy-owned,
+// unmonitored, file-less item so Arr's /api/v3/release/push approves the grab,
+// and always restores monitored=false in a defer on a fresh background context.
+func (c *Coordinator) withTemporaryMonitor(ctx context.Context, client *arr.Client, tok store.ReleaseToken, fn func() error) error {
+	if tok.ArrItemID <= 0 {
+		return fn()
+	}
+	tagID := client.ProxyTagID()
+	if tagID <= 0 {
+		if id, err := client.EnsureTag(ctx, c.cfg.ProxyTag); err == nil {
+			tagID = id
+		}
+	}
+
+	switch tok.Source {
+	case store.SourceRadarr:
+		state, err := client.GetMovieState(ctx, tok.ArrItemID)
+		if err == nil && state != nil &&
+			state.Monitored != nil && !*state.Monitored &&
+			state.HasFile != nil && !*state.HasFile &&
+			arr.HasTag(state.Tags, tagID) {
+			if err := client.SetMovieMonitored(ctx, tok.ArrItemID, true); err != nil {
+				return fmt.Errorf("temp monitor radarr movie %d: %w", tok.ArrItemID, err)
+			}
+			defer func() {
+				rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if err := client.SetMovieMonitored(rCtx, tok.ArrItemID, false); err != nil {
+					c.log.Warn("failed restoring radarr movie monitored=false", "movieId", tok.ArrItemID, "err", err)
+				}
+			}()
+		}
+	case store.SourceSonarr:
+		state, err := client.GetSeriesState(ctx, tok.ArrItemID)
+		if err == nil && state != nil &&
+			state.Monitored != nil && !*state.Monitored &&
+			state.Statistics != nil && state.Statistics.EpisodeFileCount != nil && *state.Statistics.EpisodeFileCount == 0 &&
+			arr.HasTag(state.Tags, tagID) {
+			var epIDs []int
+			if tok.ArrEpisodeID > 0 {
+				epIDs = []int{tok.ArrEpisodeID}
+			} else if tok.HasSeason || tok.FullSeason || tok.Season > 0 {
+				if ids, err := client.SeasonEpisodeIDs(ctx, tok.ArrItemID, tok.Season); err == nil {
+					epIDs = ids
+				}
+			}
+			if err := client.SetSeriesMonitored(ctx, tok.ArrItemID, true); err != nil {
+				return fmt.Errorf("temp monitor sonarr series %d: %w", tok.ArrItemID, err)
+			}
+			if len(epIDs) > 0 {
+				if err := client.SetEpisodesMonitored(ctx, epIDs, true); err != nil {
+					rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					_ = client.SetSeriesMonitored(rCtx, tok.ArrItemID, false)
+					cancel()
+					return fmt.Errorf("temp monitor sonarr episodes: %w", err)
+				}
+			}
+			defer func() {
+				rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if len(epIDs) > 0 {
+					if err := client.SetEpisodesMonitored(rCtx, epIDs, false); err != nil {
+						c.log.Warn("failed restoring sonarr episodes monitored=false", "seriesId", tok.ArrItemID, "err", err)
+					}
+				}
+				if err := client.SetSeriesMonitored(rCtx, tok.ArrItemID, false); err != nil {
+					c.log.Warn("failed restoring sonarr series monitored=false", "seriesId", tok.ArrItemID, "err", err)
+				}
+			}()
+		}
+	}
+	return fn()
+}
+
+func grabTarget(tok store.ReleaseToken) arr.GrabTarget {
+	switch tok.Source {
+	case store.SourceRadarr:
+		return arr.GrabTarget{MovieID: tok.ArrItemID}
+	case store.SourceSonarr:
+		return arr.GrabTarget{
+			SeriesID:     tok.ArrItemID,
+			EpisodeID:    tok.ArrEpisodeID,
+			SeasonNumber: tok.Season,
+			HasSeason:    tok.HasSeason || tok.FullSeason || tok.Season > 0,
+		}
+	default:
+		return arr.GrabTarget{}
+	}
+}
+
+func (c *Coordinator) ensureArrItem(ctx context.Context, client *arr.Client, tok store.ReleaseToken) (store.ReleaseToken, error) {
+	switch tok.Source {
+	case store.SourceRadarr:
+		if tok.ArrItemID > 0 {
+			return tok, nil
+		}
+		m, added, ensureErr := client.EnsureMovie(ctx, tok.TMDB, tok.IMDB, extractTitleQuery(tok.Title, false))
+		if ensureErr != nil {
+			return tok, ensureErr
+		}
+		if m == nil {
+			return tok, fmt.Errorf("movie not found in radarr for %q", tok.Title)
+		}
+		if added {
+			c.store.RecordProxyAdded(store.SourceRadarr, m.ID)
+			c.log.Info("auto-added unmonitored movie to radarr for rss grab", "movieId", m.ID, "title", m.Title)
+		}
+		tok.ArrItemID = m.ID
+		return tok, nil
+	case store.SourceSonarr:
+		added := false
+		if tok.ArrItemID <= 0 {
+			s, wasAdded, ensureErr := client.EnsureSeries(ctx, tok.TVDB, tok.IMDB, tok.TMDB, extractTitleQuery(tok.Title, true))
+			if ensureErr != nil {
+				return tok, ensureErr
+			}
+			if s == nil {
+				return tok, fmt.Errorf("series not found in sonarr for %q", tok.Title)
+			}
+			added = wasAdded
+			if added {
+				c.store.RecordProxyAdded(store.SourceSonarr, s.ID)
+				c.log.Info("auto-added unmonitored series to sonarr for rss grab", "seriesId", s.ID, "title", s.Title)
+			}
+			tok.ArrItemID = s.ID
+		}
+		if tok.ArrEpisodeID <= 0 && tok.Season >= 0 && tok.Episode > 0 {
+			ep, epErr := c.findEpisodeWithWait(ctx, client, tok.ArrItemID, tok.Season, tok.Episode, added)
+			if epErr != nil {
+				return tok, epErr
+			}
+			if ep != nil {
+				tok.ArrEpisodeID = ep.ID
+			}
+		}
+		return tok, nil
+	default:
+		return tok, nil
+	}
+}
+
+func (c *Coordinator) refreshRelease(ctx context.Context, client *arr.Client, tok store.ReleaseToken) (store.ReleaseToken, error) {
+	ensured, err := c.ensureArrItem(ctx, client, tok)
+	if err != nil {
+		return tok, err
+	}
+	tok = ensured
+
+	var releases []arr.Release
+	switch tok.Source {
+	case store.SourceRadarr:
+		releases, err = client.SearchMovieReleasesFresh(ctx, tok.ArrItemID)
+	case store.SourceSonarr:
+		switch {
+		case tok.ArrEpisodeID > 0:
+			releases, err = client.SearchEpisodeReleasesFresh(ctx, tok.ArrEpisodeID)
+		case tok.ArrItemID > 0 && tok.Season >= 0 && tok.Episode > 0:
+			return tok, fmt.Errorf("episode S%02dE%02d not found in sonarr", tok.Season, tok.Episode)
+		case tok.ArrItemID > 0 && (tok.HasSeason || tok.FullSeason || tok.Season > 0):
+			releases, err = client.SearchSeasonReleasesFresh(ctx, tok.ArrItemID, tok.Season)
+		}
+	}
+	if err != nil {
+		return tok, err
+	}
+
+	normTitle := normalizeName(tok.Title)
+	var titleMatch *arr.Release
+	ambiguousTitle := false
+	for i := range releases {
+		r := &releases[i]
+		// Preserve originating indexer whenever known so stale tokens never cross indexers.
+		if tok.IndexerID > 0 && r.IndexerID != tok.IndexerID {
+			continue
+		}
+		if tok.GUID != "" && r.GUID == tok.GUID {
+			tok.IndexerID = r.IndexerID
+			tok.IndexerName = r.Indexer
+			if r.DownloadURL != "" {
+				tok.DownloadURL = r.DownloadURL
+			}
+			tok.HistoryOnly = false
+			return tok, nil
+		}
+		if normTitle != "" && normalizeName(r.Title) == normTitle {
+			if titleMatch == nil {
+				titleMatch = r
+			} else {
+				ambiguousTitle = true
+			}
+		}
+	}
+	if titleMatch != nil && !ambiguousTitle {
+		tok.GUID = titleMatch.GUID
+		tok.IndexerID = titleMatch.IndexerID
+		tok.IndexerName = titleMatch.Indexer
+		if titleMatch.DownloadURL != "" {
+			tok.DownloadURL = titleMatch.DownloadURL
+		}
+		tok.HistoryOnly = false
+		return tok, nil
+	}
+	return tok, fmt.Errorf("release %q no longer available on %s (indexerId=%d)", tok.Title, tok.Source, tok.IndexerID)
+}
+
+func (c *Coordinator) sabEnabled() bool {
+	return c.cfg.GrabMode == "sab" || c.cfg.GrabMode == "both"
+}
+
+func (c *Coordinator) blackholeEnabled() bool {
+	return (c.cfg.GrabMode == "blackhole" || c.cfg.GrabMode == "both") && strings.TrimSpace(c.cfg.NZBFolder) != ""
+}
+
+func (c *Coordinator) addWaiter(title string) *waiter {
+	var buf [6]byte
+	_, _ = rand.Read(buf[:])
+	w := &waiter{
+		id:        hex.EncodeToString(buf[:]),
+		wantTitle: title,
+		normTitle: normalizeName(title),
+		ch:        make(chan capturedNZB, 1),
+	}
+	c.waiterMu.Lock()
+	c.waiters = append(c.waiters, w)
+	c.waiterMu.Unlock()
+	return w
+}
+
+func (c *Coordinator) removeWaiter(target *waiter) {
+	c.waiterMu.Lock()
+	for i, w := range c.waiters {
+		if w == target {
+			c.waiters = append(c.waiters[:i], c.waiters[i+1:]...)
+			break
+		}
+	}
+	c.waiterMu.Unlock()
+}
+
+func (c *Coordinator) claimSABWaiter(name string) (*waiter, bool) {
+	norm := normalizeName(strings.TrimSuffix(name, ".nzb"))
+	if norm == "" {
+		return nil, false
+	}
+	c.waiterMu.Lock()
+	defer c.waiterMu.Unlock()
+
+	var exact []*waiter
+	for _, w := range c.waiters {
+		if w.normTitle != "" && w.normTitle == norm {
+			exact = append(exact, w)
+		}
+	}
+	if len(exact) != 1 {
+		// Require strict normalized equality (no prefix matching) so e.g.
+		// Example.S01E1.nzb can never satisfy Example.S01E10.1080p-GROUP.
+		return nil, false
+	}
+	chosen := exact[0]
+
+	chosen.deliverMu.Lock()
+	defer chosen.deliverMu.Unlock()
+	if chosen.delivered {
+		return nil, false
+	}
+	chosen.delivered = true
+	return chosen, true
+}
+
+func (c *Coordinator) sendSABWaiter(w *waiter, name string, data []byte) {
+	select {
+	case w.ch <- capturedNZB{data: data, filename: name}:
+	default:
+	}
+}
+
+func (c *Coordinator) getCached(token string) ([]byte, string, bool) {
+	if c.cfg.NZBCacheTTL <= 0 {
+		return nil, "", false
+	}
+	now := time.Now()
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	entry, ok := c.cache[token]
+	if !ok {
+		return nil, "", false
+	}
+	if now.After(entry.expiresAt) {
+		c.cacheBytes -= int64(len(entry.data))
+		delete(c.cache, token)
+		return nil, "", false
+	}
+	entry.lastUsed = now
+	c.cache[token] = entry
+	return entry.data, entry.filename, true
+}
+
+func (c *Coordinator) putCached(token string, data []byte, filename string) {
+	if c.cfg.NZBCacheTTL <= 0 || len(data) == 0 || int64(len(data)) > MaxNZBCacheBytes {
+		return
+	}
+	now := time.Now()
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+
+	if prev, ok := c.cache[token]; ok {
+		c.cacheBytes -= int64(len(prev.data))
+		delete(c.cache, token)
+	}
+	// Evict expired entries first.
+	for k, v := range c.cache {
+		if now.After(v.expiresAt) {
+			c.cacheBytes -= int64(len(v.data))
+			delete(c.cache, k)
+		}
+	}
+	// Enforce total retained byte budget (LRU eviction).
+	for c.cacheBytes+int64(len(data)) > MaxNZBCacheBytes && len(c.cache) > 0 {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, v := range c.cache {
+			if oldestKey == "" || v.lastUsed.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.lastUsed
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		c.cacheBytes -= int64(len(c.cache[oldestKey].data))
+		delete(c.cache, oldestKey)
+	}
+	c.cache[token] = cacheEntry{
+		data:      data,
+		filename:  filename,
+		expiresAt: now.Add(c.cfg.NZBCacheTTL),
+		lastUsed:  now,
+	}
+	c.cacheBytes += int64(len(data))
+}
+
+// IsValidNZB structurally parses data as XML, verifies the root element is <nzb>,
+// rejects non-whitespace trailing/leading data outside the root, and requires at
+// least one <nzb>/<file>/<segments>/<segment> element with a non-empty message ID.
+func IsValidNZB(data []byte) bool {
+	if len(data) == 0 || len(data) > MaxNZBBytes {
+		return false
+	}
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	var rootSeen, inFile, inSegments, inSegment, hasValidSegment bool
+	var depth int
+	var segText strings.Builder
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return false
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			name := strings.ToLower(t.Name.Local)
+			switch depth {
+			case 0:
+				if rootSeen || name != "nzb" {
+					return false
+				}
+				rootSeen = true
+			case 1:
+				if name == "file" {
+					inFile = true
+				}
+			case 2:
+				if inFile && name == "segments" {
+					inSegments = true
+				}
+			case 3:
+				if inFile && inSegments && name == "segment" {
+					inSegment = true
+					segText.Reset()
+				}
+			}
+			depth++
+		case xml.CharData:
+			if depth == 0 && len(bytes.TrimSpace(t)) > 0 {
+				return false
+			}
+			if inSegment && depth == 4 {
+				segText.Write(t)
+			}
+		case xml.EndElement:
+			depth--
+			name := strings.ToLower(t.Name.Local)
+			switch depth {
+			case 3:
+				if inSegment && name == "segment" {
+					if strings.TrimSpace(segText.String()) != "" {
+						hasValidSegment = true
+					}
+					inSegment = false
+					segText.Reset()
+				}
+			case 2:
+				if inSegments && name == "segments" {
+					inSegments = false
+				}
+			case 1:
+				if inFile && name == "file" {
+					inFile = false
+				}
+			}
+		}
+	}
+	return rootSeen && depth == 0 && hasValidSegment
+}
+
+func normalizeName(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func safeNZBFilename(raw, fallback string) string {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		name = strings.TrimSpace(fallback)
+	}
+	name = filepath.Base(name)
+	var b strings.Builder
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '.' || r == '_' || r == '-' || r == ' ' || r == '(' || r == ')' || r == '[' || r == ']' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), ". ")
+	if out == "" {
+		out = "release"
+	}
+	if !strings.HasSuffix(strings.ToLower(out), ".nzb") {
+		out += ".nzb"
+	}
+	return out
+}
+
+func (c *Coordinator) findEpisodeWithWait(ctx context.Context, client *arr.Client, seriesID, season, ep int, newlyAdded bool) (*arr.Episode, error) {
+	episode, err := client.FindEpisode(ctx, seriesID, season, ep)
+	if err != nil || episode != nil || !newlyAdded {
+		return episode, err
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	backoffs := []time.Duration{150 * time.Millisecond, 250 * time.Millisecond, 350 * time.Millisecond}
+	attempt := 0
+	for time.Now().Before(deadline) {
+		wait := 500 * time.Millisecond
+		if attempt < len(backoffs) {
+			wait = backoffs[attempt]
+		}
+		attempt++
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+		episode, err = client.FindEpisode(ctx, seriesID, season, ep)
+		if err != nil || episode != nil {
+			return episode, err
+		}
+	}
+	return nil, nil
+}
+
+var (
+	reTVStop       = regexp.MustCompile(`(?i)\bS\d{1,2}(?:E\d{1,3})?\b`)
+	reMovieYear    = regexp.MustCompile(`\b((?:19|20)\d{2})\b`)
+	reQualityToken = regexp.MustCompile(`(?i)\b(2160p|1080p|720p|480p|UHD|BluRay|WEB-DL|WEBRip|HDTV|REMUX|REPACK|PROPER)\b`)
+)
+
+// extractTitleQuery derives a clean title lookup string from a scene/P2P release
+// name so Arr auto-add can still resolve RSS items lacking IMDB/TMDB/TVDB IDs.
+func extractTitleQuery(releaseTitle string, isTV bool) string {
+	s := strings.TrimSpace(releaseTitle)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, ".", " ")
+	s = strings.ReplaceAll(s, "_", " ")
+
+	if isTV {
+		if loc := reTVStop.FindStringIndex(s); loc != nil && loc[0] > 0 {
+			s = s[:loc[0]]
+		}
+	} else {
+		if loc := reMovieYear.FindStringIndex(s); loc != nil && loc[0] > 0 {
+			s = s[:loc[1]]
+		} else if loc := reQualityToken.FindStringIndex(s); loc != nil && loc[0] > 0 {
+			s = s[:loc[0]]
+		}
+	}
+	return strings.Join(strings.Fields(s), " ")
+}

@@ -1,0 +1,68 @@
+# Example for connecting arr-nzb-proxy to EXISTING Radarr / Sonarr instances.
+# For a standalone isolated stack (recommended), use docker-compose.yml instead.
+services:
+  arr-nzb-proxy:
+    image: ghcr.io/drondeseries/arr-nzb-proxy:latest
+    container_name: arr-nzb-proxy
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      LISTEN_ADDR: ":8090"
+      PROXY_API_KEY: "change-me-to-a-long-random-secret"
+      PUBLIC_BASE_URL: "http://arr-nzb-proxy:8090"
+      SAB_PUBLIC_URL: "http://arr-nzb-proxy:8090"
+      DATA_DIR: "/data"
+      LOG_LEVEL: "info"
+
+      # Existing Radarr (movies)
+      RADARR_URL: "http://radarr:7878"
+      RADARR_API_KEY: "your-radarr-api-key"
+      RADARR_DOWNLOAD_CLIENT_NAME: "Arr NZB Proxy"
+      # Dedicated EMPTY root folder visible inside Radarr (never your media library!)
+      RADARR_PROXY_ROOT_FOLDER: "/arr-proxy-empty/radarr"
+      # Optional; defaults to first quality profile if unset
+      # RADARR_QUALITY_PROFILE_ID: "1"
+
+      # Existing Sonarr (TV & anime)
+      SONARR_URL: "http://sonarr:8989"
+      SONARR_API_KEY: "your-sonarr-api-key"
+      SONARR_DOWNLOAD_CLIENT_NAME: "Arr NZB Proxy"
+      SONARR_PROXY_ROOT_FOLDER: "/arr-proxy-empty/sonarr"
+      # SONARR_QUALITY_PROFILE_ID: "1"
+
+      # Library isolation & auto-add safety
+      AUTO_ADD_MISSING: "true"
+      ALLOW_DEFAULT_ROOT_FOLDER: "false"
+      REQUIRE_DEDICATED_DOWNLOAD_CLIENT: "true"
+      PROXY_TAG: "arr-nzb-proxy"
+      PROXY_CLEANUP_TTL: "24h"
+
+      # Auto-register a Priority=50 tag-restricted SAB download client
+      AUTO_REGISTER_DOWNLOAD_CLIENT: "true"
+      AUTO_REGISTER_CLIENT_TYPE: "sab"
+      AUTO_REGISTER_PRIORITY: "50"
+
+      # NZB capture (both | blackhole | sab)
+      GRAB_MODE: "both"
+      NZB_FOLDER: "/nzb-blackhole"
+      BLACKHOLE_DELETE_AFTER_CAPTURE: "true"
+      # BLACKHOLE_ARCHIVE_FOLDER: "/data/archive"
+      SAVE_NZBS_TO_FOLDER: "true"
+      SAB_CATEGORY: "arr-nzb-proxy"
+      GRAB_TIMEOUT: "25s"
+      NZB_CACHE_TTL: "6h"
+      SEARCH_CACHE_TTL: "10m"
+
+      # Token & private downloadUrl retention (0 = unlimited; state.json is chmod 0600)
+      STORE_MAX_TOKENS: "200000"
+      STORE_MAX_AGE: "0"
+
+      # Live Arr-only RSS feed polling (NO Prowlarr)
+      RSS_REFRESH_INTERVAL: "15m"
+      RSS_CALENDAR_SEARCH: "false"
+      RSS_CALENDAR_MAX_PER_CYCLE: "5"
+    volumes:
+      - ./data:/data
+      # Share this folder with Sonarr/Radarr if using Usenet Blackhole mode
+      - ./nzb-blackhole:/nzb-blackhole

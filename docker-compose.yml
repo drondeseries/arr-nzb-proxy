@@ -1,0 +1,94 @@
+services:
+  radarr-proxy:
+    image: lscr.io/linuxserver/radarr:latest
+    container_name: radarr-proxy
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      TZ: "${TZ:-UTC}"
+    ports:
+      # Optional: bind to localhost only for initial setup; remove once configured
+      - "127.0.0.1:7878:7878"
+    volumes:
+      - ./config/radarr:/config
+      - ./empty-root/radarr:/empty-root
+
+  sonarr-proxy:
+    image: lscr.io/linuxserver/sonarr:latest
+    container_name: sonarr-proxy
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      TZ: "${TZ:-UTC}"
+    ports:
+      # Optional: bind to localhost only for initial setup; remove once configured
+      - "127.0.0.1:8989:8989"
+    volumes:
+      - ./config/sonarr:/config
+      - ./empty-root/sonarr:/empty-root
+
+  arr-nzb-proxy:
+    image: ghcr.io/drondeseries/arr-nzb-proxy:latest
+    container_name: arr-nzb-proxy
+    restart: unless-stopped
+    depends_on:
+      - radarr-proxy
+      - sonarr-proxy
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      TZ: "${TZ:-UTC}"
+      LISTEN_ADDR: ":8090"
+      PROXY_API_KEY: "${PROXY_API_KEY:?set PROXY_API_KEY in .env}"
+      PUBLIC_BASE_URL: "http://arr-nzb-proxy:8090"
+      SAB_PUBLIC_URL: "http://arr-nzb-proxy:8090"
+      DATA_DIR: "/data"
+      LOG_LEVEL: "info"
+
+      RADARR_URL: "http://radarr-proxy:7878"
+      RADARR_API_KEY: "${RADARR_API_KEY:-}"
+      RADARR_DOWNLOAD_CLIENT_NAME: "Arr NZB Proxy"
+      RADARR_PROXY_ROOT_FOLDER: "/empty-root"
+
+      SONARR_URL: "http://sonarr-proxy:8989"
+      SONARR_API_KEY: "${SONARR_API_KEY:-}"
+      SONARR_DOWNLOAD_CLIENT_NAME: "Arr NZB Proxy"
+      SONARR_PROXY_ROOT_FOLDER: "/empty-root"
+
+      # Library isolation & auto-add safety
+      AUTO_ADD_MISSING: "true"
+      ALLOW_DEFAULT_ROOT_FOLDER: "false"
+      REQUIRE_DEDICATED_DOWNLOAD_CLIENT: "true"
+      PROXY_TAG: "arr-nzb-proxy"
+      PROXY_CLEANUP_TTL: "24h"
+
+      # Auto-register Priority=50 tag-restricted built-in SAB receiver
+      AUTO_REGISTER_DOWNLOAD_CLIENT: "true"
+      AUTO_REGISTER_CLIENT_TYPE: "sab"
+      AUTO_REGISTER_PRIORITY: "50"
+
+      # NZB capture
+      GRAB_MODE: "both"
+      NZB_FOLDER: "/nzb-blackhole"
+      BLACKHOLE_DELETE_AFTER_CAPTURE: "true"
+      SAVE_NZBS_TO_FOLDER: "true"
+      SAB_CATEGORY: "arr-nzb-proxy"
+      GRAB_TIMEOUT: "25s"
+      NZB_CACHE_TTL: "6h"
+      SEARCH_CACHE_TTL: "10m"
+
+      # Token & private downloadUrl retention (state.json is always chmod 0600)
+      STORE_MAX_TOKENS: "200000"
+      STORE_MAX_AGE: "0"
+
+      # Live Arr-only RSS feed polling (set rssSyncInterval=0 inside Radarr/Sonarr)
+      RSS_REFRESH_INTERVAL: "15m"
+      RSS_CALENDAR_SEARCH: "false"
+      RSS_CALENDAR_MAX_PER_CYCLE: "5"
+    volumes:
+      - ./data:/data
+      - ./nzb-blackhole:/nzb-blackhole
