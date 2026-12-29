@@ -45,6 +45,22 @@ func TestLoadFromEnvDefaultsAndSafetyInterlocks(t *testing.T) {
 	if cfg.GrabTimeout != 25*time.Second {
 		t.Fatalf("GrabTimeout = %v, want 25s", cfg.GrabTimeout)
 	}
+	if cfg.AutoConfigureProxyArr {
+		t.Fatalf("AutoConfigureProxyArr should default to false")
+	}
+
+	cfgAuto, err := LoadFromEnv(mapEnv(map[string]string{
+		"PROXY_API_KEY":            "secret123",
+		"RADARR_URL":               "http://radarr:7878/",
+		"RADARR_API_KEY":           "rkey",
+		"AUTO_CONFIGURE_PROXY_ARR": "true",
+	}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfgAuto.AutoConfigureProxyArr {
+		t.Fatalf("expected AUTO_CONFIGURE_PROXY_ARR=true to enable AutoConfigureProxyArr")
+	}
 }
 
 func TestLoadValidationErrors(t *testing.T) {

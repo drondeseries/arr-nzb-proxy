@@ -46,13 +46,12 @@ docker compose up -d radarr-proxy sonarr-proxy
 
 Open Radarr (`http://127.0.0.1:7878`) and Sonarr (`http://127.0.0.1:8989`):
 
-1. **Add root folder:** *Settings → Media Management → Root Folders → Add* `/empty-root`.
-2. **Allow all qualities:** *Settings → Profiles → Any* → check **all** quality items and enable **Upgrades Allowed** (ensures `release/push` never rejects a valid quality).
-3. **Disable duplicate RSS scheduler:** *Settings → Indexers → Show Advanced → RSS Sync Interval* = `0` (`arr-nzb-proxy` pulls live RSS every 15 minutes itself).
-4. **Add your private indexers directly** (do **not** proxy through Prowlarr):
+1. **Add your private indexers directly** (do **not** proxy through Prowlarr):
    - Set **Enable Automatic Search** = Off, **Enable Interactive Search** = On.
    - Set **Enable RSS** = On **only** for unlimited/high-quota indexers (leave Off for low daily-quota indexers so RSS never exhausts API limits).
-5. **Copy API keys** from *Settings → General → Security* into `.env`, and set `PROXY_API_KEY` (e.g. `openssl rand -hex 32`).
+2. **Copy API keys** from *Settings → General → Security* into `.env`, and set `PROXY_API_KEY` (e.g. `openssl rand -hex 32`).
+
+*(With `AUTO_CONFIGURE_PROXY_ARR=true` in `docker-compose.yml`, `arr-nzb-proxy` automatically creates the `/empty-root` root folder, sets `rssSyncInterval=0`, and enables all qualities + `upgradeAllowed=true` on each proxy Arr's default quality profile on startup.)*
 
 ### 4. Start `arr-nzb-proxy`
 
@@ -94,7 +93,7 @@ See [`docker-compose.example.yml`](docker-compose.example.yml) if you prefer con
 | `PROXY_API_KEY` | *(required)* | API key clients pass to `/api` |
 | `PUBLIC_BASE_URL` | auto | Base URL emitted in Newznab `<link>`/`<enclosure>` URLs |
 | `SAB_PUBLIC_URL` | `PUBLIC_BASE_URL` | URL Radarr/Sonarr use to reach `/sab/api` |
-| `DATA_DIR` | `/data` | Directory holding `state.json` (`chmod 0600`) |
+| `DATA_DIR` | `/data` | Directory holding `state.json` and append-only `state.wal` (`chmod 0600`) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
 | `RADARR_URL` / `RADARR_API_KEY` | — | Radarr v3 base URL and API key |
 | `SONARR_URL` / `SONARR_API_KEY` | — | Sonarr v3/v4 base URL and API key |
@@ -110,7 +109,8 @@ See [`docker-compose.example.yml`](docker-compose.example.yml) if you prefer con
 | `AUTO_REGISTER_DOWNLOAD_CLIENT` | `false` | Auto-register Priority `50` tag-restricted client on startup (`true` in `docker-compose.yml`) |
 | `AUTO_REGISTER_CLIENT_TYPE` | `sab` | `sab` or `blackhole` |
 | `AUTO_REGISTER_PRIORITY` | `50` | Priority for auto-registered download client |
-| `GRAB_MODE` | `both` | `both`, `sab`, or `blackhole` |
+| `AUTO_CONFIGURE_PROXY_ARR` | `false` | Optional one-click bootstrap for dedicated proxy Arrs (`true` in `docker-compose.yml`; keep `false` for existing media-library Arrs) |
+| `GRAB_MODE` | `both` | `both`, `sab` (enables up to 4 parallel grabs), or `blackhole` |
 | `NZB_FOLDER` | — | Shared folder for blackhole capture and/or saving SAB `.nzb` copies |
 | `SAVE_NZBS_TO_FOLDER` | `true` | Also write a copy of SAB-captured `.nzb` files to `NZB_FOLDER` |
 | `BLACKHOLE_DELETE_AFTER_CAPTURE` | `true` | Delete blackhole `.nzb` after reading it |
@@ -133,7 +133,7 @@ See [`docker-compose.example.yml`](docker-compose.example.yml) if you prefer con
 ## Security & Isolation Guarantees
 
 - **Zero direct indexer traffic & zero Prowlarr calls:** Indexers only ever see official Radarr/Sonarr.
-- **Private `downloadUrl` storage:** `state.json` is atomically written with `0600` permissions; upstream `downloadUrl`s are never emitted in Newznab XML responses or logs.
+- **Private append-only WAL storage:** Mutations append to `state.wal` (`0600`) and compact atomically into `state.json` (`0600`) at 8 MiB and on graceful shutdown, keeping 200k+ token stores O(delta) fast while tolerating truncated WAL tails. Upstream `downloadUrl`s are never emitted in Newznab XML responses or logs.
 - **3-guard TTL cleanup & temporary-monitor safety:** Cleanup and temporary monitoring during `release/push` only touch items that still carry `PROXY_TAG`, are unmonitored, and have zero files on disk — and `monitored: false` is always restored in a `defer`.
 - **Hardened capture:** Strict normalized SAB filename matching (Unicode-safe, claim-before-write), bounded multipart reads with early auth, `O_NOFOLLOW` regular-file blackhole reads, and full structural `<nzb>/<file>/<segments>/<segment>` XML validation.
 - **Multi-arch public image:** `ghcr.io/drondeseries/arr-nzb-proxy:latest` (`linux/amd64` + `linux/arm64`).
@@ -148,7 +148,7 @@ See [`docker-compose.example.yml`](docker-compose.example.yml) if you prefer con
 
 - `GET /api?t=caps|movie|tvsearch|search|get` — Standard Newznab API
 - `GET|POST /sab/api` — Built-in SABnzbd receiver (`version`, `get_config`, `fullstatus`, `queue`, `history`, `addfile`)
-- `GET /healthz` — Lightweight JSON health check
+- `GET /healthz` — JSON health check including token count, grab tier counters (`grabs`), and latest RSS refresh telemetry (`rss`)
 
 ## GitHub Actions
 

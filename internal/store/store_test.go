@@ -110,3 +110,86 @@ func TestUnlimitedRetentionDisablesPruning(t *testing.T) {
 		t.Fatalf("expected all 5 tokens retained with unlimited options, got %d", st.Count())
 	}
 }
+
+func TestWALReplayTruncatedTailAndCompaction(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().UTC().Truncate(time.Second)
+	t1 := st.Put(ReleaseToken{Source: SourceRadarr, GUID: "snap-1", IndexerID: 1, Title: "Snap.Movie", PubDate: base})
+	if err := st.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	// Second flush writes incrementally to state.wal (0600) instead of rewriting state.json.
+	t2 := st.Put(ReleaseToken{Source: SourceRadarr, GUID: "wal-1", IndexerID: 1, Title: "WAL.Movie", PubDate: base.Add(time.Minute), DownloadURL: "https://indexer.example/get?id=w1"})
+	st.RecordProxyAdded(SourceRadarr, 77)
+	if err := st.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(filepath.Join(dir, walFileName))
+	if err != nil {
+		t.Fatalf("expected state.wal after incremental flush: %v", err)
+	}
+	if mode := fi.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("state.wal perm = %o, want 0600", mode)
+	}
+	// Simulate an unclean shutdown with a truncated trailing JSONL line.
+	f, err := os.OpenFile(filepath.Join(dir, walFileName), os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"op":"put","token":{"token":"r_trunc`); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	// Reopen without calling Close() on st to simulate crash recovery.
+	st.flushMu.Lock()
+	st.closed = true
+	if st.flushTimer != nil {
+		st.flushTimer.Stop()
+	}
+	st.flushMu.Unlock()
+
+	st2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open with truncated WAL tail failed: %v", err)
+	}
+	if _, ok := st2.Get(t1.Token); !ok {
+		t.Fatalf("missing snapshot token after WAL replay")
+	}
+	got, ok := st2.Get(t2.Token)
+	if !ok || got.DownloadURL != "https://indexer.example/get?id=w1" {
+		t.Fatalf("missing WAL token after replay: ok=%v got=%+v", ok, got)
+	}
+	if ids := st2.ExpiredProxyAdded(SourceRadarr, -time.Hour); len(ids) != 0 {
+		t.Fatalf("unexpected expired ids with negative ttl: %v", ids)
+	}
+	if err := st2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Close compacts state.wal into state.json and removes state.wal.
+	if _, err := os.Stat(filepath.Join(dir, walFileName)); !os.IsNotExist(err) {
+		t.Fatalf("expected state.wal removed after Close compaction, got err=%v", err)
+	}
+	st3, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st3.Close()
+	if st3.Count() != 2 {
+		t.Fatalf("expected 2 tokens after compaction reload, got %d", st3.Count())
+	}
+	if ids := st3.ExpiredProxyAdded(SourceRadarr, 0); len(ids) != 0 {
+		t.Fatalf("unexpected ids: %v", ids)
+	}
+	st3.mu.RLock()
+	_, has77 := st3.proxyAddedItems["radarr:77"]
+	st3.mu.RUnlock()
+	if !has77 {
+		t.Fatalf("expected proxyAddedItems[radarr:77] retained after WAL replay and compaction")
+	}
+}

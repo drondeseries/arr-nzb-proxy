@@ -724,6 +724,144 @@ func (c *Client) DefaultQualityProfileID(ctx context.Context) (int, error) {
 	return profiles[0].ID, nil
 }
 
+// BootstrapProxyArr configures a dedicated proxy Arr instance so fresh stacks
+// work without manual UI clicks: ensures ProxyRootFolder exists, disables
+// Arr's duplicate RSS sync scheduler (rssSyncInterval=0), and allows all
+// qualities with upgradeAllowed=true on the default quality profile.
+func (c *Client) BootstrapProxyArr(ctx context.Context) error {
+	var errs []error
+
+	if rootFolder := strings.TrimSpace(c.cfg.ProxyRootFolder); rootFolder != "" {
+		if err := c.ensureRootFolder(ctx, rootFolder); err != nil {
+			errs = append(errs, fmt.Errorf("%s root folder: %w", c.kind, err))
+		}
+	}
+
+	if err := c.disableRSSSyncInterval(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("%s indexer config: %w", c.kind, err))
+	}
+
+	if err := c.allowAllQualities(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("%s quality profile: %w", c.kind, err))
+	}
+
+	return errors.Join(errs...)
+}
+
+func normalizeRootPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "/" {
+		return "/"
+	}
+	return strings.TrimRight(p, "/")
+}
+
+func (c *Client) ensureRootFolder(ctx context.Context, rootFolder string) error {
+	var folders []struct {
+		Path string `json:"path"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v3/rootfolder", nil, &folders); err != nil {
+		return err
+	}
+	want := normalizeRootPath(rootFolder)
+	for _, f := range folders {
+		if normalizeRootPath(f.Path) == want {
+			return nil
+		}
+	}
+	return c.doJSON(ctx, http.MethodPost, "/api/v3/rootfolder", map[string]any{
+		"path": rootFolder,
+	}, nil)
+}
+
+func (c *Client) disableRSSSyncInterval(ctx context.Context) error {
+	var cfg map[string]any
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v3/config/indexer", nil, &cfg); err != nil {
+		return err
+	}
+	if cfg == nil {
+		return nil
+	}
+	if cur, ok := asInt(cfg["rssSyncInterval"]); ok && cur == 0 {
+		return nil
+	}
+	cfg["rssSyncInterval"] = 0
+	path := "/api/v3/config/indexer"
+	if id, ok := asInt(cfg["id"]); ok && id > 0 {
+		path = fmt.Sprintf("/api/v3/config/indexer/%d", id)
+	}
+	return c.doJSON(ctx, http.MethodPut, path, cfg, nil)
+}
+
+func (c *Client) allowAllQualities(ctx context.Context) error {
+	qpID, err := c.DefaultQualityProfileID(ctx)
+	if err != nil {
+		return err
+	}
+	var profiles []map[string]any
+	if err := c.doJSON(ctx, http.MethodGet, "/api/v3/qualityprofile", nil, &profiles); err != nil {
+		return err
+	}
+	var target map[string]any
+	for _, p := range profiles {
+		if id, ok := asInt(p["id"]); ok && id == qpID {
+			target = p
+			break
+		}
+	}
+	if target == nil {
+		return fmt.Errorf("quality profile %d not found", qpID)
+	}
+	changed := false
+	if up, ok := target["upgradeAllowed"].(bool); !ok || !up {
+		target["upgradeAllowed"] = true
+		changed = true
+	}
+	if items, ok := target["items"].([]any); ok {
+		if allowAllQualityItems(items) {
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return c.doJSON(ctx, http.MethodPut, fmt.Sprintf("/api/v3/qualityprofile/%d", qpID), target, nil)
+}
+
+func allowAllQualityItems(items []any) bool {
+	changed := false
+	for _, raw := range items {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if allowed, ok := item["allowed"].(bool); !ok || !allowed {
+			item["allowed"] = true
+			changed = true
+		}
+		if nested, ok := item["items"].([]any); ok && len(nested) > 0 {
+			if allowAllQualityItems(nested) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func asInt(v any) (int, bool) {
+	switch x := v.(type) {
+	case float64:
+		return int(x), true
+	case int:
+		return x, true
+	case json.Number:
+		n, err := x.Int64()
+		return int(n), err == nil
+	default:
+		return 0, false
+	}
+}
+
 // --- Radarr ---
 
 func (c *Client) ensureMovieCache(ctx context.Context) ([]Movie, error) {

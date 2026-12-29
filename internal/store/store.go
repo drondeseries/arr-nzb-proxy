@@ -1,11 +1,14 @@
 package store
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -26,7 +29,9 @@ const (
 	// MaxAge bounds how long unseen tokens remain in the store.
 	MaxAge = 30 * 24 * time.Hour
 
-	stateFileName = "state.json"
+	stateFileName   = "state.json"
+	walFileName     = "state.wal"
+	walCompactBytes = 8 << 20
 )
 
 // ReleaseToken maps an opaque, Ether bareGUID-compatible token back to a
@@ -98,6 +103,14 @@ type persistedState struct {
 	ProxyAddedItems map[string]time.Time    `json:"proxyAddedItems"`
 }
 
+type walEntry struct {
+	Op           string        `json:"op"`
+	Token        *ReleaseToken `json:"token,omitempty"`
+	ProxyAddKey  string        `json:"proxyAddKey,omitempty"`
+	ProxyAddedAt *time.Time    `json:"proxyAddedAt,omitempty"`
+	ProxyDelKey  string        `json:"proxyDelKey,omitempty"`
+}
+
 // Store persists release tokens, RSS history, and proxy-added Arr items.
 type Store struct {
 	mu              sync.RWMutex
@@ -105,15 +118,18 @@ type Store struct {
 	now             func() time.Time
 	tokens          map[string]ReleaseToken
 	proxyAddedItems map[string]time.Time
+	pendingWAL      []walEntry
 
-	flushMu    sync.Mutex
-	flushWG    sync.WaitGroup
-	dirty      bool
-	flushTimer *time.Timer
-	closed     bool
-	lastErr    error
-	maxTokens  int
-	maxAge     time.Duration
+	flushMu      sync.Mutex
+	flushWG      sync.WaitGroup
+	dirty        bool
+	needSnapshot bool
+	walSize      int64
+	flushTimer   *time.Timer
+	closed       bool
+	lastErr      error
+	maxTokens    int
+	maxAge       time.Duration
 }
 
 // Open loads (or creates) state.json inside dir using default retention limits.
@@ -149,25 +165,88 @@ func (s *Store) statePath() string {
 	return filepath.Join(s.dir, stateFileName)
 }
 
+func (s *Store) walPath() string {
+	return filepath.Join(s.dir, walFileName)
+}
+
 func (s *Store) load() error {
 	data, err := os.ReadFile(s.statePath())
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("read state file: %w", err)
+		}
+	} else {
+		var st persistedState
+		if err := json.Unmarshal(data, &st); err != nil {
+			return fmt.Errorf("parse state file: %w", err)
+		}
+		if st.Tokens != nil {
+			s.tokens = st.Tokens
+		}
+		if st.ProxyAddedItems != nil {
+			s.proxyAddedItems = st.ProxyAddedItems
+		}
+	}
+
+	if err := s.replayWAL(); err != nil {
+		return err
+	}
+	s.pruneLocked()
+	return nil
+}
+
+func (s *Store) replayWAL() error {
+	f, err := os.Open(s.walPath())
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		return fmt.Errorf("read state file: %w", err)
+		return fmt.Errorf("open wal file: %w", err)
 	}
-	var st persistedState
-	if err := json.Unmarshal(data, &st); err != nil {
-		return fmt.Errorf("parse state file: %w", err)
+	defer f.Close()
+
+	if fi, err := f.Stat(); err == nil {
+		s.walSize = fi.Size()
 	}
-	if st.Tokens != nil {
-		s.tokens = st.Tokens
+
+	reader := bufio.NewReader(f)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var entry walEntry
+			if err := json.Unmarshal(trimmed, &entry); err != nil {
+				// Tolerate a truncated/corrupt tail record from an unclean shutdown.
+				if errors.Is(readErr, io.EOF) {
+					s.needSnapshot = true
+					break
+				}
+				return fmt.Errorf("parse wal entry: %w", err)
+			}
+			switch entry.Op {
+			case "put":
+				if entry.Token != nil && entry.Token.Token != "" {
+					s.tokens[entry.Token.Token] = *entry.Token
+				}
+			case "proxy_add":
+				if entry.ProxyAddKey != "" && entry.ProxyAddedAt != nil {
+					if _, exists := s.proxyAddedItems[entry.ProxyAddKey]; !exists {
+						s.proxyAddedItems[entry.ProxyAddKey] = entry.ProxyAddedAt.UTC()
+					}
+				}
+			case "proxy_del":
+				if entry.ProxyDelKey != "" {
+					delete(s.proxyAddedItems, entry.ProxyDelKey)
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return fmt.Errorf("read wal file: %w", readErr)
+		}
 	}
-	if st.ProxyAddedItems != nil {
-		s.proxyAddedItems = st.ProxyAddedItems
-	}
-	s.pruneLocked()
 	return nil
 }
 
@@ -224,7 +303,9 @@ func (s *Store) Put(tok ReleaseToken) ReleaseToken {
 			tok.DownloadURL = existing.DownloadURL
 		}
 	}
+	tokCopy := tok
 	s.tokens[tok.Token] = tok
+	s.pendingWAL = append(s.pendingWAL, walEntry{Op: "put", Token: &tokCopy})
 	s.pruneLocked()
 	s.mu.Unlock()
 
@@ -289,7 +370,9 @@ func (s *Store) PutMany(items []ReleaseToken) []ReleaseToken {
 				tok.DownloadURL = existing.DownloadURL
 			}
 		}
+		tokCopy := tok
 		s.tokens[tok.Token] = tok
+		s.pendingWAL = append(s.pendingWAL, walEntry{Op: "put", Token: &tokCopy})
 		out[i] = tok
 	}
 	s.pruneLocked()
@@ -384,7 +467,9 @@ func (s *Store) RecordProxyAdded(source string, itemID int) {
 	key := fmt.Sprintf("%s:%d", source, itemID)
 	s.mu.Lock()
 	if _, exists := s.proxyAddedItems[key]; !exists {
-		s.proxyAddedItems[key] = s.now().UTC()
+		now := s.now().UTC()
+		s.proxyAddedItems[key] = now
+		s.pendingWAL = append(s.pendingWAL, walEntry{Op: "proxy_add", ProxyAddKey: key, ProxyAddedAt: &now})
 	}
 	s.mu.Unlock()
 	s.scheduleFlush()
@@ -396,6 +481,9 @@ func (s *Store) RemoveProxyAdded(source string, itemID int) {
 	s.mu.Lock()
 	_, ok := s.proxyAddedItems[key]
 	delete(s.proxyAddedItems, key)
+	if ok {
+		s.pendingWAL = append(s.pendingWAL, walEntry{Op: "proxy_del", ProxyDelKey: key})
+	}
 	s.mu.Unlock()
 	if ok {
 		s.scheduleFlush()
@@ -525,8 +613,10 @@ func (s *Store) runScheduledFlush() {
 	s.flushMu.Unlock()
 }
 
-// Flush atomically writes the current store state to state.json.
-// Flush operations are serialized so an older snapshot can never overwrite a newer one.
+// Flush persists pending store mutations using append-only WAL writes when
+// state.json exists and the WAL stays under walCompactBytes, otherwise
+// compacting atomically into state.json and removing state.wal.
+// Flush operations are serialized so older writes can never overwrite newer ones.
 func (s *Store) Flush() error {
 	if s.dir == "" {
 		return nil
@@ -537,7 +627,87 @@ func (s *Store) Flush() error {
 }
 
 func (s *Store) flushLocked() error {
-	s.mu.RLock()
+	s.mu.Lock()
+	entries := s.pendingWAL
+	s.pendingWAL = nil
+	s.mu.Unlock()
+
+	if s.needSnapshot {
+		return s.compactLocked()
+	}
+	if _, err := os.Stat(s.statePath()); errors.Is(err, os.ErrNotExist) {
+		return s.compactLocked()
+	}
+	if len(entries) == 0 {
+		if s.walSize >= walCompactBytes {
+			return s.compactLocked()
+		}
+		s.dirty = false
+		s.lastErr = nil
+		return nil
+	}
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	for i := range entries {
+		if err := enc.Encode(&entries[i]); err != nil {
+			s.lastErr = fmt.Errorf("marshal wal entry: %w", err)
+			return s.lastErr
+		}
+	}
+	if s.walSize+int64(buf.Len()) >= walCompactBytes {
+		return s.compactLocked()
+	}
+
+	f, err := os.OpenFile(s.walPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		s.restorePendingWAL(entries)
+		s.lastErr = fmt.Errorf("open wal file: %w", err)
+		return s.lastErr
+	}
+	if err := os.Chmod(s.walPath(), 0o600); err != nil {
+		_ = f.Close()
+		s.restorePendingWAL(entries)
+		s.lastErr = fmt.Errorf("chmod wal file: %w", err)
+		return s.lastErr
+	}
+	n, err := f.Write(buf.Bytes())
+	if err != nil {
+		_ = f.Close()
+		s.restorePendingWAL(entries)
+		s.lastErr = fmt.Errorf("write wal file: %w", err)
+		return s.lastErr
+	}
+	if err := f.Close(); err != nil {
+		s.restorePendingWAL(entries)
+		s.lastErr = fmt.Errorf("close wal file: %w", err)
+		return s.lastErr
+	}
+	s.walSize += int64(n)
+	s.mu.Lock()
+	s.dirty = len(s.pendingWAL) > 0
+	s.mu.Unlock()
+	s.lastErr = nil
+	return nil
+}
+
+func (s *Store) restorePendingWAL(entries []walEntry) {
+	s.mu.Lock()
+	if len(s.pendingWAL) == 0 {
+		s.pendingWAL = entries
+	} else {
+		merged := make([]walEntry, 0, len(entries)+len(s.pendingWAL))
+		merged = append(merged, entries...)
+		merged = append(merged, s.pendingWAL...)
+		s.pendingWAL = merged
+	}
+	s.mu.Unlock()
+}
+
+func (s *Store) compactLocked() error {
+	s.mu.Lock()
+	// Snapshot already includes all in-memory mutations up to this point.
+	s.pendingWAL = nil
 	st := persistedState{
 		Tokens:          make(map[string]ReleaseToken, len(s.tokens)),
 		ProxyAddedItems: make(map[string]time.Time, len(s.proxyAddedItems)),
@@ -548,15 +718,17 @@ func (s *Store) flushLocked() error {
 	for k, v := range s.proxyAddedItems {
 		st.ProxyAddedItems[k] = v
 	}
-	s.mu.RUnlock()
+	s.mu.Unlock()
 
 	data, err := json.Marshal(st)
 	if err != nil {
+		s.needSnapshot = true
 		s.lastErr = fmt.Errorf("marshal state: %w", err)
 		return s.lastErr
 	}
 	tmp, err := os.CreateTemp(s.dir, "state-*.tmp")
 	if err != nil {
+		s.needSnapshot = true
 		s.lastErr = fmt.Errorf("create temp state file: %w", err)
 		return s.lastErr
 	}
@@ -564,30 +736,42 @@ func (s *Store) flushLocked() error {
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
+		s.needSnapshot = true
 		s.lastErr = fmt.Errorf("write temp state file: %w", err)
 		return s.lastErr
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
+		s.needSnapshot = true
 		s.lastErr = fmt.Errorf("close temp state file: %w", err)
 		return s.lastErr
 	}
 	if err := os.Chmod(tmpName, 0o600); err != nil {
 		_ = os.Remove(tmpName)
+		s.needSnapshot = true
 		s.lastErr = fmt.Errorf("chmod temp state file: %w", err)
 		return s.lastErr
 	}
 	if err := os.Rename(tmpName, s.statePath()); err != nil {
 		_ = os.Remove(tmpName)
+		s.needSnapshot = true
 		s.lastErr = fmt.Errorf("rename state file: %w", err)
 		return s.lastErr
 	}
-	s.dirty = false
+	if err := os.Remove(s.walPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.lastErr = fmt.Errorf("remove wal file: %w", err)
+		return s.lastErr
+	}
+	s.walSize = 0
+	s.needSnapshot = false
+	s.mu.Lock()
+	s.dirty = len(s.pendingWAL) > 0
+	s.mu.Unlock()
 	s.lastErr = nil
 	return nil
 }
 
-// Close cancels pending debounced flushes, waits for any active flush, and persists state if dirty.
+// Close cancels pending debounced flushes, waits for any active flush, and compacts state.json if dirty or a WAL exists.
 func (s *Store) Close() error {
 	s.flushMu.Lock()
 	s.closed = true
@@ -601,8 +785,8 @@ func (s *Store) Close() error {
 
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
-	if s.dirty {
-		return s.flushLocked()
+	if s.dir != "" && (s.dirty || s.walSize > 0 || s.needSnapshot) {
+		return s.compactLocked()
 	}
 	return s.lastErr
 }

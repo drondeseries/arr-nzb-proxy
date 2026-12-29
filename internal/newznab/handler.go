@@ -23,13 +23,14 @@ import (
 // Handler serves Ether-compatible Newznab /api endpoints backed strictly by
 // Sonarr and Radarr.
 type Handler struct {
-	cfg     config.Config
-	radarr  *arr.Client
-	sonarr  *arr.Client
-	store   *store.Store
-	grabber *grab.Coordinator
-	ready   atomic.Bool
-	log     *slog.Logger
+	cfg      config.Config
+	radarr   *arr.Client
+	sonarr   *arr.Client
+	store    *store.Store
+	grabber  *grab.Coordinator
+	rssStats atomic.Value // func() any
+	ready    atomic.Bool
+	log      *slog.Logger
 }
 
 // NewHandler constructs the Newznab API handler.
@@ -55,6 +56,11 @@ func (h *Handler) SetReady(ready bool) {
 	h.ready.Store(ready)
 }
 
+// SetRSSStatsFunc registers a callback supplying RSS refresh telemetry for /healthz.
+func (h *Handler) SetRSSStatsFunc(fn func() any) {
+	h.rssStats.Store(fn)
+}
+
 // Register mounts /api, /api/, and /healthz onto mux.
 func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api", h.ServeAPI)
@@ -70,6 +76,12 @@ func (h *Handler) ServeHealth(w http.ResponseWriter, _ *http.Request) {
 		"tokens": h.store.Count(),
 		"radarr": h.radarr != nil,
 		"sonarr": h.sonarr != nil,
+	}
+	if h.grabber != nil {
+		resp["grabs"] = h.grabber.Stats()
+	}
+	if fn, ok := h.rssStats.Load().(func() any); ok && fn != nil {
+		resp["rss"] = fn()
 	}
 	_ = json.NewEncoder(w).Encode(resp)
 }

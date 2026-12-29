@@ -630,4 +630,112 @@ func TestGrabPushRejectedFallsBackToRefresh(t *testing.T) {
 	if monitored {
 		t.Fatalf("expected movie restored to monitored=false after rejected push")
 	}
+	stats := coord.Stats()
+	if stats.RefreshFallbacks != 1 {
+		t.Fatalf("expected RefreshFallbacks=1, got %+v", stats)
+	}
+}
+
+func TestParallelSABGrabsAndStats(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.ProxyAPIKey = "apikey"
+	cfg.SABAPIKey = "sabkey"
+	cfg.GrabMode = "sab"
+	cfg.GrabTimeout = 3 * time.Second
+
+	var coord *Coordinator
+	var entered atomic.Int32
+	bothEntered := make(chan struct{})
+
+	arrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/downloadclient":
+			_ = json.NewEncoder(w).Encode([]arr.DownloadClient{{ID: 5, Name: "Arr NZB Proxy", Enable: true, Protocol: "usenet", Implementation: "Sabnzbd", Fields: []arr.DownloadClientField{{Name: "urlBase", Value: "/sab"}}}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/release":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			title := "Movie.One.2026"
+			if body["guid"] == "par-2" {
+				title = "Movie.Two.2026"
+			}
+			// Barrier guarantees both grabs hold a grabSlot concurrently; fails if serialized.
+			if entered.Add(1) == 2 {
+				close(bothEntered)
+			}
+			select {
+			case <-bothEntered:
+			case <-time.After(2 * time.Second):
+				t.Errorf("timed out waiting for parallel SAB grab %q", title)
+				http.Error(w, "serialized", http.StatusGatewayTimeout)
+				return
+			}
+			go func(name string) {
+				var buf bytes.Buffer
+				mw := multipart.NewWriter(&buf)
+				_ = mw.WriteField("mode", "addfile")
+				_ = mw.WriteField("apikey", "sabkey")
+				_ = mw.WriteField("nzbname", name)
+				fw, _ := mw.CreateFormFile("name", name+".nzb")
+				_, _ = fw.Write([]byte(sampleNZB))
+				_ = mw.Close()
+
+				req := httptest.NewRequest(http.MethodPost, "/sab/api", &buf)
+				req.Header.Set("Content-Type", mw.FormDataContentType())
+				rr := httptest.NewRecorder()
+				coord.SABHandler().ServeHTTP(rr, req)
+				if rr.Code != http.StatusOK {
+					t.Errorf("SAB addfile status=%d body=%s", rr.Code, rr.Body.String())
+				}
+			}(title)
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer arrSrv.Close()
+
+	st, _ := store.Open("")
+	radarr := arr.NewClient(arr.KindRadarr, config.ArrConfig{URL: arrSrv.URL, APIKey: "rk", DownloadClientID: 5}, cfg)
+	if _, err := radarr.EnsureDownloadClient(context.Background(), arr.RegisterOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	coord = NewCoordinator(cfg, radarr, nil, st, nil)
+
+	t1 := st.Put(store.ReleaseToken{Source: store.SourceRadarr, GUID: "par-1", IndexerID: 1, Title: "Movie.One.2026", ArrItemID: 1})
+	t2 := st.Put(store.ReleaseToken{Source: store.SourceRadarr, GUID: "par-2", IndexerID: 1, Title: "Movie.Two.2026", ArrItemID: 2})
+
+	var wg sync.WaitGroup
+	for _, tok := range []store.ReleaseToken{t1, t2} {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			if _, _, err := coord.FetchNZB(context.Background(), id); err != nil {
+				t.Errorf("FetchNZB(%s) failed: %v", id, err)
+			}
+		}(tok.Token)
+	}
+	wg.Wait()
+
+	// Trigger one cached hit.
+	if _, _, err := coord.FetchNZB(context.Background(), t1.Token); err != nil {
+		t.Fatalf("cached FetchNZB failed: %v", err)
+	}
+	stats := coord.Stats()
+	if stats.InCacheGrabs != 2 || stats.CacheHits != 1 || stats.Failures != 0 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+}
+
+func TestBlackholeModeRemainsSerialized(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.GrabMode = "both"
+	coord := NewCoordinator(cfg, nil, nil, nil, nil)
+	if cap(coord.grabSlot) != 1 {
+		t.Fatalf("expected grabSlot cap=1 when blackhole enabled, got %d", cap(coord.grabSlot))
+	}
+	cfg.GrabMode = "sab"
+	coordSAB := NewCoordinator(cfg, nil, nil, nil, nil)
+	if cap(coordSAB.grabSlot) != 4 {
+		t.Fatalf("expected grabSlot cap=4 in sab mode, got %d", cap(coordSAB.grabSlot))
+	}
 }

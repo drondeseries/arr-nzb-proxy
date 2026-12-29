@@ -70,9 +70,11 @@ services:
       AUTO_REGISTER_DOWNLOAD_CLIENT: "true"
       AUTO_REGISTER_CLIENT_TYPE: "sab"
       AUTO_REGISTER_PRIORITY: "50"
+      # Auto-configure dedicated proxy Arrs (root folder, rssSyncInterval=0, all qualities)
+      AUTO_CONFIGURE_PROXY_ARR: "true"
 
-      # NZB capture
-      GRAB_MODE: "both"
+      # NZB capture ("sab" enables up to 4 parallel grabs; "both"/"blackhole" serialize)
+      GRAB_MODE: "sab"
       NZB_FOLDER: "/nzb-blackhole"
       BLACKHOLE_DELETE_AFTER_CAPTURE: "true"
       SAVE_NZBS_TO_FOLDER: "true"
@@ -81,7 +83,7 @@ services:
       NZB_CACHE_TTL: "6h"
       SEARCH_CACHE_TTL: "10m"
 
-      # Token & private downloadUrl retention (state.json is always chmod 0600)
+      # Token & private downloadUrl retention (WAL state.wal + state.json, chmod 0600)
       STORE_MAX_TOKENS: "200000"
       STORE_MAX_AGE: "0"
 

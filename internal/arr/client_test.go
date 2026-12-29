@@ -373,3 +373,118 @@ func TestEnsureMovieAppendsToWarmCache(t *testing.T) {
 		t.Fatalf("expected only 1 /api/v3/movie call, got %d", listCalls.Load())
 	}
 }
+
+func TestBootstrapProxyArr(t *testing.T) {
+	var createdRoot string
+	var putIndexerCfg map[string]any
+	var putProfile map[string]any
+	var indexerPutCount, profilePutCount, rootPostCount int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/rootfolder":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"path": "/existing"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/rootfolder":
+			rootPostCount++
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			createdRoot, _ = body["path"].(string)
+			_ = json.NewEncoder(w).Encode(body)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/config/indexer":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 1, "rssSyncInterval": 15, "minimumAge": 0})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v3/config/indexer/1":
+			indexerPutCount++
+			_ = json.NewDecoder(r.Body).Decode(&putIndexerCfg)
+			_ = json.NewEncoder(w).Encode(putIndexerCfg)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/qualityprofile":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"id":             1,
+					"name":           "Any",
+					"upgradeAllowed": false,
+					"items": []any{
+						map[string]any{"name": "HDTV-1080p", "allowed": false},
+						map[string]any{
+							"name":    "WEB 1080p",
+							"allowed": true,
+							"items": []any{
+								map[string]any{"name": "WEBDL-1080p", "allowed": false},
+							},
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v3/qualityprofile/1":
+			profilePutCount++
+			_ = json.NewDecoder(r.Body).Decode(&putProfile)
+			_ = json.NewEncoder(w).Encode(putProfile)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	global := config.Defaults()
+	global.ProxyAPIKey = "k"
+	c := NewClient(KindRadarr, config.ArrConfig{URL: srv.URL, APIKey: "rk", ProxyRootFolder: "/empty-root"}, global)
+
+	if err := c.BootstrapProxyArr(context.Background()); err != nil {
+		t.Fatalf("BootstrapProxyArr failed: %v", err)
+	}
+	if rootPostCount != 1 || createdRoot != "/empty-root" {
+		t.Fatalf("expected root folder /empty-root created once, got count=%d path=%q", rootPostCount, createdRoot)
+	}
+	if indexerPutCount != 1 || putIndexerCfg["rssSyncInterval"] != float64(0) || putIndexerCfg["minimumAge"] != float64(0) {
+		t.Fatalf("unexpected indexer config update: count=%d cfg=%+v", indexerPutCount, putIndexerCfg)
+	}
+	if profilePutCount != 1 || putProfile["upgradeAllowed"] != true {
+		t.Fatalf("unexpected profile update: count=%d profile=%+v", profilePutCount, putProfile)
+	}
+	items := putProfile["items"].([]any)
+	if items[0].(map[string]any)["allowed"] != true {
+		t.Fatalf("expected top-level quality allowed=true, got %+v", items[0])
+	}
+	nested := items[1].(map[string]any)["items"].([]any)
+	if nested[0].(map[string]any)["allowed"] != true {
+		t.Fatalf("expected nested quality allowed=true, got %+v", nested[0])
+	}
+}
+
+func TestBootstrapProxyArrNoOpWhenAlreadyConfigured(t *testing.T) {
+	var writes int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writes++
+		}
+		switch r.URL.Path {
+		case "/api/v3/rootfolder":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"path": "/empty-root/"}})
+		case "/api/v3/config/indexer":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 1, "rssSyncInterval": 0})
+		case "/api/v3/qualityprofile":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"id":             1,
+					"name":           "Any",
+					"upgradeAllowed": true,
+					"items": []any{
+						map[string]any{"name": "HDTV-1080p", "allowed": true},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	global := config.Defaults()
+	global.ProxyAPIKey = "k"
+	c := NewClient(KindSonarr, config.ArrConfig{URL: srv.URL, APIKey: "sk", ProxyRootFolder: "/empty-root"}, global)
+	if err := c.BootstrapProxyArr(context.Background()); err != nil {
+		t.Fatalf("BootstrapProxyArr failed: %v", err)
+	}
+	if writes != 0 {
+		t.Fatalf("expected zero write calls when already configured, got %d", writes)
+	}
+}

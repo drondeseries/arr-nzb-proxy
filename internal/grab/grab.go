@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -60,6 +61,15 @@ type capturedNZB struct {
 	filename string
 }
 
+// Stats captures cumulative grab coordinator telemetry.
+type Stats struct {
+	CacheHits        int64 `json:"cacheHits"`
+	InCacheGrabs     int64 `json:"inCacheGrabs"`
+	PushGrabs        int64 `json:"pushGrabs"`
+	RefreshFallbacks int64 `json:"refreshFallbacks"`
+	Failures         int64 `json:"failures"`
+}
+
 // Coordinator manages NZB grabs through Sonarr/Radarr, deduplicating
 // concurrent requests, caching recent payloads with a byte budget, and
 // capturing NZBs from either the built-in SABnzbd receiver or the Usenet
@@ -78,18 +88,28 @@ type Coordinator struct {
 	inflightMu sync.Mutex
 	inflight   map[string]*inflightCall
 
-	// Single context-aware grab slot serializes Arr grabs so overlapping
-	// blackhole captures across Radarr/Sonarr cannot cross-capture files.
+	// Context-aware grab slot: capacity 4 in SAB-only mode for parallel grabs,
+	// capacity 1 whenever blackhole capture is enabled to avoid cross-capture.
 	grabSlot chan struct{}
 
 	waiterMu sync.Mutex
 	waiters  []*waiter
+
+	cacheHits        atomic.Int64
+	inCacheGrabs     atomic.Int64
+	pushGrabs        atomic.Int64
+	refreshFallbacks atomic.Int64
+	failures         atomic.Int64
 }
 
 // NewCoordinator creates a grab coordinator.
 func NewCoordinator(cfg config.Config, radarr, sonarr *arr.Client, st *store.Store, log *slog.Logger) *Coordinator {
 	if log == nil {
 		log = slog.Default()
+	}
+	slotCap := 1
+	if cfg.GrabMode == "sab" {
+		slotCap = 4
 	}
 	return &Coordinator{
 		cfg:      cfg,
@@ -99,7 +119,18 @@ func NewCoordinator(cfg config.Config, radarr, sonarr *arr.Client, st *store.Sto
 		log:      log,
 		cache:    make(map[string]cacheEntry),
 		inflight: make(map[string]*inflightCall),
-		grabSlot: make(chan struct{}, 1),
+		grabSlot: make(chan struct{}, slotCap),
+	}
+}
+
+// Stats returns a snapshot of cumulative grab telemetry counters.
+func (c *Coordinator) Stats() Stats {
+	return Stats{
+		CacheHits:        c.cacheHits.Load(),
+		InCacheGrabs:     c.inCacheGrabs.Load(),
+		PushGrabs:        c.pushGrabs.Load(),
+		RefreshFallbacks: c.refreshFallbacks.Load(),
+		Failures:         c.failures.Load(),
 	}
 }
 
@@ -111,6 +142,7 @@ func (c *Coordinator) FetchNZB(ctx context.Context, token string) ([]byte, strin
 	}
 
 	if data, name, hit := c.getCached(token); hit {
+		c.cacheHits.Add(1)
 		return data, name, nil
 	}
 
@@ -138,6 +170,7 @@ func (c *Coordinator) FetchNZB(ctx context.Context, token string) ([]byte, strin
 
 	data, name, err := c.performGrab(ctx, tok)
 	if err != nil {
+		c.failures.Add(1)
 		call.err = err
 		return nil, "", err
 	}
@@ -197,12 +230,14 @@ func (c *Coordinator) performGrab(ctx context.Context, tok store.ReleaseToken) (
 	}
 
 	// Resolve history-only items via a fresh interactive search before grabbing.
+	usedRefresh := false
 	if tok.HistoryOnly || tok.GUID == "" {
 		refreshed, err := c.refreshRelease(grabCtx, client, tok)
 		if err != nil {
 			return nil, "", fmt.Errorf("resolve history release %q: %w", tok.Title, err)
 		}
 		tok = refreshed
+		usedRefresh = true
 		c.store.Put(tok)
 	} else if tok.ArrItemID <= 0 {
 		// Fast path for live RSS releases already cached in Arr: ensure the
@@ -233,7 +268,11 @@ func (c *Coordinator) performGrab(ctx context.Context, tok store.ReleaseToken) (
 			})
 			if pushErr == nil {
 				c.log.Info("arr release grabbed via saved downloadUrl push", "source", tok.Source, "title", tok.Title)
-				return c.awaitCapture(grabCtx, w, useBlackhole, bhSnap, tok.Title)
+				data, name, capErr := c.awaitCapture(grabCtx, w, useBlackhole, bhSnap, tok.Title)
+				if capErr == nil {
+					c.pushGrabs.Add(1)
+				}
+				return data, name, capErr
 			}
 			c.log.Info("saved downloadUrl push fell back to refresh", "source", tok.Source, "title", tok.Title, "err", pushErr)
 		}
@@ -249,10 +288,19 @@ func (c *Coordinator) performGrab(ctx context.Context, tok store.ReleaseToken) (
 			return nil, "", retryErr
 		}
 		tok = refreshed
+		usedRefresh = true
 		c.store.Put(tok)
 	}
 
-	return c.awaitCapture(grabCtx, w, useBlackhole, bhSnap, tok.Title)
+	data, name, capErr := c.awaitCapture(grabCtx, w, useBlackhole, bhSnap, tok.Title)
+	if capErr == nil {
+		if usedRefresh {
+			c.refreshFallbacks.Add(1)
+		} else {
+			c.inCacheGrabs.Add(1)
+		}
+	}
+	return data, name, capErr
 }
 
 func (c *Coordinator) awaitCapture(ctx context.Context, w *waiter, useBlackhole bool, bhSnap map[string]fileMeta, title string) ([]byte, string, error) {

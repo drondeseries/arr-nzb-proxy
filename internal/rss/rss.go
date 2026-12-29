@@ -2,6 +2,8 @@ package rss
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
@@ -15,6 +17,16 @@ import (
 const (
 	calendarSearchCooldown = 6 * time.Hour
 )
+
+// Stats captures the most recent live RSS refresh telemetry per Arr backend.
+type Stats struct {
+	RadarrCount       int    `json:"radarrCount"`
+	RadarrLastRefresh string `json:"radarrLastRefresh,omitempty"`
+	RadarrLastError   string `json:"radarrLastError,omitempty"`
+	SonarrCount       int    `json:"sonarrCount"`
+	SonarrLastRefresh string `json:"sonarrLastRefresh,omitempty"`
+	SonarrLastError   string `json:"sonarrLastError,omitempty"`
+}
 
 // Aggregator synthesizes a 100% Sonarr/Radarr-only RSS feed from Arr grab
 // history, optional bounded calendar interactive searches, and cached proxy
@@ -30,6 +42,28 @@ type Aggregator struct {
 
 	mu           sync.Mutex
 	lastSearched map[string]time.Time
+	stats        Stats
+}
+
+// Stats returns a snapshot of the most recent RSS refresh telemetry.
+func (a *Aggregator) Stats() Stats {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.stats
+}
+
+func sanitizeRSSError(err error) string {
+	var he *arr.HTTPError
+	if errors.As(err, &he) {
+		return fmt.Sprintf("HTTP %d", he.StatusCode)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	return "request failed"
 }
 
 // NewAggregator constructs an Arr-only RSS aggregator.
@@ -88,7 +122,10 @@ func (a *Aggregator) Refresh(ctx context.Context) {
 func (a *Aggregator) syncRadarrRSS(ctx context.Context) {
 	releases, err := a.radarr.FetchRSS(ctx)
 	if err != nil {
-		a.log.Debug("rss radarr live feed fetch failed", "err", err)
+		a.mu.Lock()
+		a.stats.RadarrLastError = sanitizeRSSError(err)
+		a.mu.Unlock()
+		a.log.Debug("rss radarr live feed fetch failed", "err", sanitizeRSSError(err))
 		return
 	}
 	batch := make([]store.ReleaseToken, 0, len(releases))
@@ -114,13 +151,21 @@ func (a *Aggregator) syncRadarrRSS(ctx context.Context) {
 		})
 	}
 	a.store.PutMany(batch)
+	a.mu.Lock()
+	a.stats.RadarrCount = len(batch)
+	a.stats.RadarrLastRefresh = time.Now().UTC().Format(time.RFC3339)
+	a.stats.RadarrLastError = ""
+	a.mu.Unlock()
 	a.log.Info("rss feed refreshed", "source", "radarr", "count", len(batch))
 }
 
 func (a *Aggregator) syncSonarrRSS(ctx context.Context) {
 	releases, err := a.sonarr.FetchRSS(ctx)
 	if err != nil {
-		a.log.Debug("rss sonarr live feed fetch failed", "err", err)
+		a.mu.Lock()
+		a.stats.SonarrLastError = sanitizeRSSError(err)
+		a.mu.Unlock()
+		a.log.Debug("rss sonarr live feed fetch failed", "err", sanitizeRSSError(err))
 		return
 	}
 	batch := make([]store.ReleaseToken, 0, len(releases))
@@ -160,6 +205,11 @@ func (a *Aggregator) syncSonarrRSS(ctx context.Context) {
 		})
 	}
 	a.store.PutMany(batch)
+	a.mu.Lock()
+	a.stats.SonarrCount = len(batch)
+	a.stats.SonarrLastRefresh = time.Now().UTC().Format(time.RFC3339)
+	a.stats.SonarrLastError = ""
+	a.mu.Unlock()
 	a.log.Info("rss feed refreshed", "source", "sonarr", "count", len(batch))
 }
 

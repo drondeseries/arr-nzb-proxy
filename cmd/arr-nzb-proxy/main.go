@@ -101,6 +101,13 @@ func main() {
 	}
 
 	if radarrClient != nil {
+		if cfg.AutoConfigureProxyArr {
+			if err := radarrClient.BootstrapProxyArr(ctx); err != nil {
+				log.Warn("radarr proxy bootstrap failed", "err", err)
+			} else {
+				log.Info("radarr proxy Arr bootstrapped")
+			}
+		}
 		if cfg.CanAutoAdd(cfg.Radarr) || cfg.AutoRegisterDownloadClient {
 			if tagID, err := radarrClient.EnsureTag(ctx, cfg.ProxyTag); err != nil {
 				log.Warn("radarr proxy tag init failed", "tag", cfg.ProxyTag, "err", err)
@@ -120,6 +127,13 @@ func main() {
 	}
 
 	if sonarrClient != nil {
+		if cfg.AutoConfigureProxyArr {
+			if err := sonarrClient.BootstrapProxyArr(ctx); err != nil {
+				log.Warn("sonarr proxy bootstrap failed", "err", err)
+			} else {
+				log.Info("sonarr proxy Arr bootstrapped")
+			}
+		}
 		if cfg.CanAutoAdd(cfg.Sonarr) || cfg.AutoRegisterDownloadClient {
 			if tagID, err := sonarrClient.EnsureTag(ctx, cfg.ProxyTag); err != nil {
 				log.Warn("sonarr proxy tag init failed", "tag", cfg.ProxyTag, "err", err)
@@ -163,6 +177,7 @@ func main() {
 
 	if cfg.RSSRefreshInterval > 0 {
 		agg := rss.NewAggregator(radarrClient, sonarrClient, st, cfg.RSSRefreshInterval, cfg.RSSCalendarSearch, cfg.RSSCalendarMaxPerCycle, log)
+		nnz.SetRSSStatsFunc(func() any { return agg.Stats() })
 		go agg.Run(ctx)
 		log.Info("RSS aggregator started", "interval", cfg.RSSRefreshInterval.String(), "calendarSearch", cfg.RSSCalendarSearch)
 	}

@@ -42,6 +42,8 @@ services:
       AUTO_REGISTER_DOWNLOAD_CLIENT: "true"
       AUTO_REGISTER_CLIENT_TYPE: "sab"
       AUTO_REGISTER_PRIORITY: "50"
+      # Leave false for existing media-library Arrs (never mutate their profiles/settings!)
+      AUTO_CONFIGURE_PROXY_ARR: "false"
 
       # NZB capture (both | blackhole | sab)
       GRAB_MODE: "both"

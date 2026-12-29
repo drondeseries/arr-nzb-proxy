@@ -145,4 +145,30 @@ func TestAggregatorLiveRSSRadarrAndSonarr(t *testing.T) {
 	if aTotal != 1 || anime[0].IndexerName != "AnimeIndexer" || anime[0].Season != 2 || anime[0].Episode != 1 {
 		t.Fatalf("unexpected anime RSS items: total=%d items=%+v", aTotal, anime)
 	}
+	stats := agg.Stats()
+	if stats.RadarrCount != 1 || stats.RadarrLastRefresh == "" || stats.RadarrLastError != "" {
+		t.Fatalf("unexpected radarr RSS stats: %+v", stats)
+	}
+	if stats.SonarrCount != 2 || stats.SonarrLastRefresh == "" || stats.SonarrLastError != "" {
+		t.Fatalf("unexpected sonarr RSS stats: %+v", stats)
+	}
+}
+
+func TestAggregatorSanitizesRSSErrorStats(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "http://secret.example/api?apikey=topsecret", http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	cfg := config.Defaults()
+	cfg.ProxyAPIKey = "k"
+	radarr := arr.NewClient(arr.KindRadarr, config.ArrConfig{URL: srv.URL, APIKey: "rk"}, cfg)
+	st, _ := store.Open("")
+	agg := NewAggregator(radarr, nil, st, time.Minute, false, 0, nil)
+	agg.Refresh(context.Background())
+
+	stats := agg.Stats()
+	if stats.RadarrLastError != "HTTP 429" {
+		t.Fatalf("expected sanitized error %q, got %q", "HTTP 429", stats.RadarrLastError)
+	}
 }

@@ -52,6 +52,9 @@ type Config struct {
 	AutoRegisterClientType     string `json:"autoRegisterClientType"`
 	AutoRegisterPriority       int    `json:"autoRegisterPriority"`
 	SABPublicURL               string `json:"sabPublicUrl"`
+	// Optional one-click bootstrap for dedicated proxy Arr instances (default false
+	// so existing media-library Arrs are never modified unless opted in).
+	AutoConfigureProxyArr bool `json:"autoConfigureProxyArr"`
 
 	// NZB capture / grabber
 	GrabMode                    string        `json:"grabMode"`
@@ -87,6 +90,7 @@ func Defaults() Config {
 		AutoRegisterDownloadClient:     false,
 		AutoRegisterClientType:         "sab",
 		AutoRegisterPriority:           50,
+		AutoConfigureProxyArr:          false,
 		GrabMode:                       "both",
 		BlackholeDeleteAfterCapture:    true,
 		SaveNZBsToFolder:               true,
@@ -120,6 +124,7 @@ type jsonConfig struct {
 	AutoRegisterClientType         *string    `json:"autoRegisterClientType"`
 	AutoRegisterPriority           *int       `json:"autoRegisterPriority"`
 	SABPublicURL                   *string    `json:"sabPublicUrl"`
+	AutoConfigureProxyArr          *bool      `json:"autoConfigureProxyArr"`
 	GrabMode                       *string    `json:"grabMode"`
 	NZBFolder                      *string    `json:"nzbFolder"`
 	BlackholeDeleteAfterCapture    *bool      `json:"blackholeDeleteAfterCapture"`
@@ -203,6 +208,9 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	}
 	if v := strings.TrimSpace(getenv("SAB_PUBLIC_URL")); v != "" {
 		cfg.SABPublicURL = v
+	}
+	if err := applyBoolEnv(&cfg.AutoConfigureProxyArr, "AUTO_CONFIGURE_PROXY_ARR", getenv); err != nil {
+		return Config{}, err
 	}
 
 	if v := strings.TrimSpace(getenv("GRAB_MODE")); v != "" {
@@ -469,6 +477,9 @@ func applyJSONFile(cfg *Config, path string) error {
 	}
 	if jc.SABPublicURL != nil {
 		cfg.SABPublicURL = *jc.SABPublicURL
+	}
+	if jc.AutoConfigureProxyArr != nil {
+		cfg.AutoConfigureProxyArr = *jc.AutoConfigureProxyArr
 	}
 	if jc.GrabMode != nil {
 		cfg.GrabMode = *jc.GrabMode

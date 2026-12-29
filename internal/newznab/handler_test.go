@@ -172,3 +172,31 @@ func TestMovieSearchInterleavesResolutionsAndAggregatesLimit(t *testing.T) {
 		t.Fatalf("expected top 10 to mix 2160p/1080p/720p, got saw2160=%v saw1080=%v saw720=%v", saw2160, saw1080, saw720)
 	}
 }
+
+func TestHealthzIncludesGrabsAndRSSTelemetry(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.ProxyAPIKey = "secret"
+	st, _ := store.Open("")
+	grabber := grab.NewCoordinator(cfg, nil, nil, st, nil)
+	h := NewHandler(cfg, nil, nil, st, grabber, nil)
+	h.SetRSSStatsFunc(func() any {
+		return map[string]any{"radarrCount": 42, "sonarrCount": 17}
+	})
+
+	rr := httptest.NewRecorder()
+	h.ServeHealth(rr, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("invalid healthz JSON: %v", err)
+	}
+	if _, ok := payload["grabs"].(map[string]any); !ok {
+		t.Fatalf("expected grabs object in /healthz, got %+v", payload)
+	}
+	rssMap, ok := payload["rss"].(map[string]any)
+	if !ok || rssMap["radarrCount"] != float64(42) || rssMap["sonarrCount"] != float64(17) {
+		t.Fatalf("expected rss object in /healthz, got %+v", payload)
+	}
+}
