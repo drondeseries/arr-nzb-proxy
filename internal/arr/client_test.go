@@ -548,3 +548,24 @@ func TestDoJSONRedactsAPIKeyInHTTPError(t *testing.T) {
 		t.Fatalf("expected apikey redacted in HTTPError, got %q", err.Error())
 	}
 }
+
+func TestWaitForReadyEnforcesOverallTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(2 * time.Second):
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	global := config.Defaults()
+	global.ProxyAPIKey = "k"
+	c := NewClient(KindRadarr, config.ArrConfig{URL: srv.URL, APIKey: "rk"}, global)
+	start := time.Now()
+	if err := c.WaitForReady(context.Background(), 250*time.Millisecond); err == nil {
+		t.Fatalf("expected timeout error")
+	}
+	if elapsed := time.Since(start); elapsed > 1200*time.Millisecond {
+		t.Fatalf("WaitForReady exceeded overall timeout: %v", elapsed)
+	}
+}

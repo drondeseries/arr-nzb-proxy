@@ -31,8 +31,9 @@ const (
 	StatCacheHit = "cache_hit"
 	StatFailure  = "failure"
 
-	maxStatEvents = 10000
-	statWindow    = 24 * time.Hour
+	maxRecentGrabs = 200
+	statBucketSize = 15 * time.Minute
+	statWindow     = 24 * time.Hour
 
 	// MaxTokens bounds the number of persisted release tokens.
 	MaxTokens = 20000
@@ -163,6 +164,22 @@ type RecentGrab struct {
 	Title       string    `json:"title,omitempty"`
 }
 
+// StatBucket stores aggregated counters for one indexer in a 15-minute bucket.
+type StatBucket struct {
+	BucketUnix  int64        `json:"bucketUnix"`
+	Source      string       `json:"source"`
+	IndexerID   int          `json:"indexerId"`
+	IndexerName string       `json:"indexerName"`
+	Counts      WindowTotals `json:"counts"`
+}
+
+type bucketKey struct {
+	bucketUnix  int64
+	source      string
+	indexerID   int
+	indexerName string
+}
+
 // StatsSnapshot is returned by Store.StatsSnapshot for /stats reporting.
 type StatsSnapshot struct {
 	Summary24h     WindowTotals       `json:"summary24h"`
@@ -172,13 +189,16 @@ type StatsSnapshot struct {
 }
 
 type persistedState struct {
+	WALSeq          uint64                   `json:"walSeq,omitempty"`
 	Tokens          map[string]ReleaseToken  `json:"tokens"`
 	ProxyAddedItems map[string]time.Time     `json:"proxyAddedItems"`
 	IndexerStats    map[string]IndexerTotals `json:"indexerStats,omitempty"`
-	StatEvents      []StatEvent              `json:"statEvents,omitempty"`
+	StatBuckets     []StatBucket             `json:"statBuckets,omitempty"`
+	RecentGrabs     []RecentGrab             `json:"recentGrabs,omitempty"`
 }
 
 type walEntry struct {
+	Seq          uint64        `json:"seq,omitempty"`
 	Op           string        `json:"op"`
 	Token        *ReleaseToken `json:"token,omitempty"`
 	ProxyAddKey  string        `json:"proxyAddKey,omitempty"`
@@ -195,9 +215,12 @@ type Store struct {
 	tokens          map[string]ReleaseToken
 	proxyAddedItems map[string]time.Time
 	indexerStats    map[string]IndexerTotals
-	statEvents      []StatEvent
+	statBuckets     map[bucketKey]WindowTotals
+	recentGrabs     []RecentGrab
 	rssOrder        []string
 	pendingWAL      []walEntry
+	snapshotSeq     uint64
+	nextSeq         uint64
 
 	flushMu      sync.Mutex
 	flushWG      sync.WaitGroup
@@ -230,6 +253,7 @@ func OpenWithOptions(dir string, maxTokens int, maxAge time.Duration) (*Store, e
 		tokens:          make(map[string]ReleaseToken),
 		proxyAddedItems: make(map[string]time.Time),
 		indexerStats:    make(map[string]IndexerTotals),
+		statBuckets:     make(map[bucketKey]WindowTotals),
 		maxTokens:       maxTokens,
 		maxAge:          maxAge,
 	}
@@ -269,9 +293,15 @@ func (s *Store) load() error {
 		if st.IndexerStats != nil {
 			s.indexerStats = st.IndexerStats
 		}
-		if len(st.StatEvents) > 0 {
-			s.statEvents = st.StatEvents
+		for _, b := range st.StatBuckets {
+			bk := bucketKey{bucketUnix: b.BucketUnix, source: b.Source, indexerID: b.IndexerID, indexerName: b.IndexerName}
+			s.statBuckets[bk] = b.Counts
 		}
+		if len(st.RecentGrabs) > 0 {
+			s.recentGrabs = st.RecentGrabs
+		}
+		s.snapshotSeq = st.WALSeq
+		s.nextSeq = st.WALSeq
 	}
 
 	if err := s.replayWAL(); err != nil {
@@ -280,6 +310,15 @@ func (s *Store) load() error {
 	s.pruneLocked()
 	s.pruneStatsLocked()
 	return nil
+}
+
+func (s *Store) appendWALLocked(entry walEntry) {
+	if s.dir == "" {
+		return
+	}
+	s.nextSeq++
+	entry.Seq = s.nextSeq
+	s.pendingWAL = append(s.pendingWAL, entry)
 }
 
 func (s *Store) replayWAL() error {
@@ -301,6 +340,11 @@ func (s *Store) replayWAL() error {
 		line, readErr := reader.ReadBytes('\n')
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
+			// Any nonempty unterminated final record requires snapshot repair before
+			// further O_APPEND writes, even when its JSON happens to be valid.
+			if errors.Is(readErr, io.EOF) && !bytes.HasSuffix(line, []byte("\n")) {
+				s.needSnapshot = true
+			}
 			var entry walEntry
 			if err := json.Unmarshal(trimmed, &entry); err != nil {
 				// Tolerate a truncated/corrupt tail record from an unclean shutdown.
@@ -309,6 +353,19 @@ func (s *Store) replayWAL() error {
 					break
 				}
 				return fmt.Errorf("parse wal entry: %w", err)
+			}
+			if entry.Seq > s.nextSeq {
+				s.nextSeq = entry.Seq
+			}
+			// Skip records already committed in the loaded snapshot checkpoint.
+			if entry.Seq > 0 && entry.Seq <= s.snapshotSeq {
+				if readErr != nil {
+					if errors.Is(readErr, io.EOF) {
+						break
+					}
+					return fmt.Errorf("read wal file: %w", readErr)
+				}
+				continue
 			}
 			switch entry.Op {
 			case "put":
@@ -397,7 +454,7 @@ func (s *Store) Put(tok ReleaseToken) ReleaseToken {
 	tokCopy := tok
 	s.tokens[tok.Token] = tok
 	s.rssOrder = nil
-	s.pendingWAL = append(s.pendingWAL, walEntry{Op: "put", Token: &tokCopy})
+	s.appendWALLocked(walEntry{Op: "put", Token: &tokCopy})
 	s.pruneLocked()
 	s.mu.Unlock()
 
@@ -465,7 +522,7 @@ func (s *Store) PutMany(items []ReleaseToken) []ReleaseToken {
 		tokCopy := tok
 		s.tokens[tok.Token] = tok
 		s.rssOrder = nil
-		s.pendingWAL = append(s.pendingWAL, walEntry{Op: "put", Token: &tokCopy})
+		s.appendWALLocked(walEntry{Op: "put", Token: &tokCopy})
 		out[i] = tok
 	}
 	s.pruneLocked()
@@ -595,7 +652,7 @@ func (s *Store) RecordProxyAdded(source string, itemID int) {
 	if _, exists := s.proxyAddedItems[key]; !exists {
 		now := s.now().UTC()
 		s.proxyAddedItems[key] = now
-		s.pendingWAL = append(s.pendingWAL, walEntry{Op: "proxy_add", ProxyAddKey: key, ProxyAddedAt: &now})
+		s.appendWALLocked(walEntry{Op: "proxy_add", ProxyAddKey: key, ProxyAddedAt: &now})
 	}
 	s.mu.Unlock()
 	s.scheduleFlush()
@@ -608,7 +665,7 @@ func (s *Store) RemoveProxyAdded(source string, itemID int) {
 	_, ok := s.proxyAddedItems[key]
 	delete(s.proxyAddedItems, key)
 	if ok {
-		s.pendingWAL = append(s.pendingWAL, walEntry{Op: "proxy_del", ProxyDelKey: key})
+		s.appendWALLocked(walEntry{Op: "proxy_del", ProxyDelKey: key})
 	}
 	s.mu.Unlock()
 	if ok {
@@ -785,6 +842,8 @@ func (s *Store) flushLocked() error {
 	enc := json.NewEncoder(&buf)
 	for i := range entries {
 		if err := enc.Encode(&entries[i]); err != nil {
+			s.needSnapshot = true
+			s.dirty = true
 			s.lastErr = fmt.Errorf("marshal wal entry: %w", err)
 			return s.lastErr
 		}
@@ -799,6 +858,10 @@ func (s *Store) flushLocked() error {
 		s.lastErr = fmt.Errorf("open wal file: %w", err)
 		return s.lastErr
 	}
+	origSize := int64(-1)
+	if fi, statErr := f.Stat(); statErr == nil {
+		origSize = fi.Size()
+	}
 	if err := os.Chmod(s.walPath(), 0o600); err != nil {
 		_ = f.Close()
 		s.restorePendingWAL(entries)
@@ -808,12 +871,21 @@ func (s *Store) flushLocked() error {
 	n, err := f.Write(buf.Bytes())
 	if err != nil {
 		_ = f.Close()
-		s.restorePendingWAL(entries)
+		if origSize >= 0 {
+			_ = os.Truncate(s.walPath(), origSize)
+		}
+		// Force snapshot compaction on retry so a partial append can never corrupt the WAL.
+		s.needSnapshot = true
+		s.dirty = true
 		s.lastErr = fmt.Errorf("write wal file: %w", err)
 		return s.lastErr
 	}
 	if err := f.Close(); err != nil {
-		s.restorePendingWAL(entries)
+		if origSize >= 0 {
+			_ = os.Truncate(s.walPath(), origSize)
+		}
+		s.needSnapshot = true
+		s.dirty = true
 		s.lastErr = fmt.Errorf("close wal file: %w", err)
 		return s.lastErr
 	}
@@ -840,13 +912,16 @@ func (s *Store) restorePendingWAL(entries []walEntry) {
 
 func (s *Store) compactLocked() error {
 	s.mu.Lock()
-	// Snapshot already includes all in-memory mutations up to this point.
+	// Snapshot already includes all in-memory mutations up to this sequence number.
 	s.pendingWAL = nil
+	walSeq := s.nextSeq
 	st := persistedState{
+		WALSeq:          walSeq,
 		Tokens:          make(map[string]ReleaseToken, len(s.tokens)),
 		ProxyAddedItems: make(map[string]time.Time, len(s.proxyAddedItems)),
 		IndexerStats:    make(map[string]IndexerTotals, len(s.indexerStats)),
-		StatEvents:      make([]StatEvent, len(s.statEvents)),
+		StatBuckets:     make([]StatBucket, 0, len(s.statBuckets)),
+		RecentGrabs:     make([]RecentGrab, len(s.recentGrabs)),
 	}
 	for k, v := range s.tokens {
 		st.Tokens[k] = v
@@ -857,7 +932,16 @@ func (s *Store) compactLocked() error {
 	for k, v := range s.indexerStats {
 		st.IndexerStats[k] = v
 	}
-	copy(st.StatEvents, s.statEvents)
+	for bk, counts := range s.statBuckets {
+		st.StatBuckets = append(st.StatBuckets, StatBucket{
+			BucketUnix:  bk.bucketUnix,
+			Source:      bk.source,
+			IndexerID:   bk.indexerID,
+			IndexerName: bk.indexerName,
+			Counts:      counts,
+		})
+	}
+	copy(st.RecentGrabs, s.recentGrabs)
 	s.mu.Unlock()
 
 	data, err := json.Marshal(st)
@@ -898,6 +982,7 @@ func (s *Store) compactLocked() error {
 		s.lastErr = fmt.Errorf("rename state file: %w", err)
 		return s.lastErr
 	}
+	s.snapshotSeq = walSeq
 	if err := os.Remove(s.walPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		s.lastErr = fmt.Errorf("remove wal file: %w", err)
 		return s.lastErr
@@ -912,8 +997,8 @@ func (s *Store) compactLocked() error {
 }
 
 // RecordStat records a per-indexer activity event, updates all-time counters
-// and the rolling 24h event window, and queues a WAL append without touching
-// the cached RSS token sort order.
+// and bounded 15-minute rolling 24h buckets, and queues a WAL append without
+// touching the cached RSS token sort order.
 func (s *Store) RecordStat(ev StatEvent) {
 	if ev.Time.IsZero() {
 		ev.Time = s.now().UTC()
@@ -929,7 +1014,7 @@ func (s *Store) RecordStat(ev StatEvent) {
 	s.mu.Lock()
 	s.applyStatLocked(ev)
 	s.pruneStatsLocked()
-	s.pendingWAL = append(s.pendingWAL, walEntry{Op: "stat", Stat: &evCopy})
+	s.appendWALLocked(walEntry{Op: "stat", Stat: &evCopy})
 	s.mu.Unlock()
 
 	s.scheduleFlush()
@@ -951,50 +1036,86 @@ func (s *Store) applyStatLocked(ev StatEvent) {
 	if s.indexerStats == nil {
 		s.indexerStats = make(map[string]IndexerTotals)
 	}
-	key := statKey(ev.Source, ev.IndexerID, ev.IndexerName)
+	if s.statBuckets == nil {
+		s.statBuckets = make(map[bucketKey]WindowTotals)
+	}
+	name := normalizeIndexerName(ev.IndexerID, ev.IndexerName)
+	ev.IndexerName = name
+	key := statKey(ev.Source, ev.IndexerID, name)
 	tot := s.indexerStats[key]
 	tot.Source = ev.Source
 	tot.IndexerID = ev.IndexerID
-	tot.IndexerName = normalizeIndexerName(ev.IndexerID, ev.IndexerName)
+	tot.IndexerName = name
 	if ev.Time.After(tot.LastSeenAt) {
 		tot.LastSeenAt = ev.Time
 	}
+
+	bUnix := ev.Time.UTC().Truncate(statBucketSize).Unix()
+	bk := bucketKey{bucketUnix: bUnix, source: ev.Source, indexerID: ev.IndexerID, indexerName: name}
+	bw := s.statBuckets[bk]
+
 	switch ev.Kind {
 	case StatSearch:
 		tot.Searches++
 		tot.SearchResults += ev.Count
+		bw.Searches++
+		bw.SearchResults += ev.Count
 	case StatRSS:
 		tot.RSSReleases += ev.Count
+		bw.RSSReleases += ev.Count
 	case StatGrab:
 		tot.Grabs += ev.Count
+		bw.Grabs += ev.Count
 		if ev.Time.After(tot.LastGrabAt) {
 			tot.LastGrabAt = ev.Time
 		}
+		s.recentGrabs = append(s.recentGrabs, RecentGrab{
+			Time: ev.Time, Kind: ev.Kind, Source: ev.Source,
+			IndexerID: ev.IndexerID, IndexerName: name, Title: ev.Title,
+		})
 	case StatCacheHit:
 		tot.CacheHits += ev.Count
+		bw.CacheHits += ev.Count
 		if ev.Time.After(tot.LastGrabAt) {
 			tot.LastGrabAt = ev.Time
 		}
+		s.recentGrabs = append(s.recentGrabs, RecentGrab{
+			Time: ev.Time, Kind: ev.Kind, Source: ev.Source,
+			IndexerID: ev.IndexerID, IndexerName: name, Title: ev.Title,
+		})
 	case StatFailure:
 		tot.Failures += ev.Count
+		bw.Failures += ev.Count
+		s.recentGrabs = append(s.recentGrabs, RecentGrab{
+			Time: ev.Time, Kind: ev.Kind, Source: ev.Source,
+			IndexerID: ev.IndexerID, IndexerName: name, Title: ev.Title,
+		})
 	}
 	s.indexerStats[key] = tot
-	s.statEvents = append(s.statEvents, ev)
+	s.statBuckets[bk] = bw
 }
 
 func (s *Store) pruneStatsLocked() {
 	cutoff := s.now().UTC().Add(-statWindow)
+	for bk := range s.statBuckets {
+		bucketEnd := time.Unix(bk.bucketUnix, 0).UTC().Add(statBucketSize)
+		if !bucketEnd.After(cutoff) {
+			delete(s.statBuckets, bk)
+		}
+	}
 	keep := 0
-	for _, ev := range s.statEvents {
-		if !ev.Time.Before(cutoff) {
-			s.statEvents[keep] = ev
+	for _, rg := range s.recentGrabs {
+		if !rg.Time.Before(cutoff) {
+			s.recentGrabs[keep] = rg
 			keep++
 		}
 	}
-	s.statEvents = s.statEvents[:keep]
-	if len(s.statEvents) > maxStatEvents {
-		drop := len(s.statEvents) - maxStatEvents
-		s.statEvents = append([]StatEvent(nil), s.statEvents[drop:]...)
+	s.recentGrabs = s.recentGrabs[:keep]
+	if len(s.recentGrabs) > maxRecentGrabs {
+		sort.Slice(s.recentGrabs, func(i, j int) bool {
+			return s.recentGrabs[i].Time.After(s.recentGrabs[j].Time)
+		})
+		s.recentGrabs = append([]RecentGrab(nil), s.recentGrabs[:maxRecentGrabs]...)
 	}
 }
 
@@ -1006,46 +1127,35 @@ func (s *Store) StatsSnapshot() StatsSnapshot {
 	s.mu.RLock()
 	var snap StatsSnapshot
 	winByKey := make(map[string]WindowTotals, len(s.indexerStats))
-	var recent []RecentGrab
 
-	for _, ev := range s.statEvents {
-		if ev.Time.Before(cutoff) {
+	for bk, counts := range s.statBuckets {
+		bucketEnd := time.Unix(bk.bucketUnix, 0).UTC().Add(statBucketSize)
+		if !bucketEnd.After(cutoff) {
 			continue
 		}
-		key := statKey(ev.Source, ev.IndexerID, ev.IndexerName)
+		key := statKey(bk.source, bk.indexerID, bk.indexerName)
 		w := winByKey[key]
-		switch ev.Kind {
-		case StatSearch:
-			w.Searches++
-			w.SearchResults += ev.Count
-			snap.Summary24h.Searches++
-			snap.Summary24h.SearchResults += ev.Count
-		case StatRSS:
-			w.RSSReleases += ev.Count
-			snap.Summary24h.RSSReleases += ev.Count
-		case StatGrab:
-			w.Grabs += ev.Count
-			snap.Summary24h.Grabs += ev.Count
-			recent = append(recent, RecentGrab{
-				Time: ev.Time, Kind: ev.Kind, Source: ev.Source,
-				IndexerID: ev.IndexerID, IndexerName: ev.IndexerName, Title: ev.Title,
-			})
-		case StatCacheHit:
-			w.CacheHits += ev.Count
-			snap.Summary24h.CacheHits += ev.Count
-			recent = append(recent, RecentGrab{
-				Time: ev.Time, Kind: ev.Kind, Source: ev.Source,
-				IndexerID: ev.IndexerID, IndexerName: ev.IndexerName, Title: ev.Title,
-			})
-		case StatFailure:
-			w.Failures += ev.Count
-			snap.Summary24h.Failures += ev.Count
-			recent = append(recent, RecentGrab{
-				Time: ev.Time, Kind: ev.Kind, Source: ev.Source,
-				IndexerID: ev.IndexerID, IndexerName: ev.IndexerName, Title: ev.Title,
-			})
-		}
+		w.Searches += counts.Searches
+		w.SearchResults += counts.SearchResults
+		w.RSSReleases += counts.RSSReleases
+		w.Grabs += counts.Grabs
+		w.CacheHits += counts.CacheHits
+		w.Failures += counts.Failures
 		winByKey[key] = w
+
+		snap.Summary24h.Searches += counts.Searches
+		snap.Summary24h.SearchResults += counts.SearchResults
+		snap.Summary24h.RSSReleases += counts.RSSReleases
+		snap.Summary24h.Grabs += counts.Grabs
+		snap.Summary24h.CacheHits += counts.CacheHits
+		snap.Summary24h.Failures += counts.Failures
+	}
+
+	recent := make([]RecentGrab, 0, len(s.recentGrabs))
+	for _, rg := range s.recentGrabs {
+		if !rg.Time.Before(cutoff) {
+			recent = append(recent, rg)
+		}
 	}
 
 	snap.Indexers = make([]IndexerStatsView, 0, len(s.indexerStats))

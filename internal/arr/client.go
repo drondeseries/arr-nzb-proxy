@@ -742,7 +742,9 @@ func (c *Client) WaitForReady(ctx context.Context, timeout time.Duration) error 
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
-	deadline := time.Now().Add(timeout)
+	overallCtx, overallCancel := context.WithTimeout(ctx, timeout)
+	defer overallCancel()
+
 	backoffs := []time.Duration{
 		500 * time.Millisecond,
 		1 * time.Second,
@@ -753,7 +755,16 @@ func (c *Client) WaitForReady(ctx context.Context, timeout time.Duration) error 
 	attempt := 0
 	var lastErr error
 	for {
-		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if overallCtx.Err() != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if lastErr != nil {
+				return fmt.Errorf("%s not ready after %s: %w", c.kind, timeout, lastErr)
+			}
+			return fmt.Errorf("%s not ready after %s: %w", c.kind, timeout, overallCtx.Err())
+		}
+		attemptCtx, cancel := context.WithTimeout(overallCtx, 5*time.Second)
 		err := c.doJSON(attemptCtx, http.MethodGet, "/api/v3/system/status", nil, nil)
 		cancel()
 		if err == nil {
@@ -767,22 +778,21 @@ func (c *Client) WaitForReady(ctx context.Context, timeout time.Duration) error 
 			return ctx.Err()
 		}
 		lastErr = err
-
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
+		if overallCtx.Err() != nil {
 			return fmt.Errorf("%s not ready after %s: %w", c.kind, timeout, lastErr)
 		}
+
 		wait := backoffs[len(backoffs)-1]
 		if attempt < len(backoffs) {
 			wait = backoffs[attempt]
 		}
-		if wait > remaining {
-			wait = remaining
-		}
 		attempt++
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-overallCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("%s not ready after %s: %w", c.kind, timeout, lastErr)
 		case <-time.After(wait):
 		}
 	}

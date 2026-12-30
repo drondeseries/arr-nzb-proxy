@@ -77,6 +77,12 @@ type Stats struct {
 	Failures         int64 `json:"failures"`
 }
 
+type itemMonitorState struct {
+	mu     sync.Mutex
+	refs   int
+	epRefs map[int]int
+}
+
 // Coordinator manages NZB grabs through Sonarr/Radarr, deduplicating
 // concurrent requests, caching recent payloads with a byte budget, and
 // capturing NZBs from either the built-in SABnzbd receiver or the Usenet
@@ -99,12 +105,17 @@ type Coordinator struct {
 	// capacity 1 whenever blackhole capture is enabled to avoid cross-capture.
 	grabSlot chan struct{}
 
+	// Serializes distinct tokens that normalize to the same release title so
+	// concurrent SAB uploads never collide on claimSABWaiter.
+	titleMu    sync.Mutex
+	titleLocks map[string]chan struct{}
+
 	waiterMu sync.Mutex
 	waiters  []*waiter
 
-	monitorMu   sync.Mutex
-	monitorRefs map[string]int
-	restoreWG   sync.WaitGroup
+	monitorMu    sync.Mutex
+	itemMonitors map[string]*itemMonitorState
+	restoreWG    sync.WaitGroup
 
 	cacheHits        atomic.Int64
 	inCacheGrabs     atomic.Int64
@@ -123,16 +134,61 @@ func NewCoordinator(cfg config.Config, radarr, sonarr *arr.Client, st *store.Sto
 		slotCap = 4
 	}
 	return &Coordinator{
-		cfg:         cfg,
-		radarr:      radarr,
-		sonarr:      sonarr,
-		store:       st,
-		log:         log,
-		cache:       make(map[string]cacheEntry),
-		inflight:    make(map[string]*inflightCall),
-		grabSlot:    make(chan struct{}, slotCap),
-		monitorRefs: make(map[string]int),
+		cfg:          cfg,
+		radarr:       radarr,
+		sonarr:       sonarr,
+		store:        st,
+		log:          log,
+		cache:        make(map[string]cacheEntry),
+		inflight:     make(map[string]*inflightCall),
+		grabSlot:     make(chan struct{}, slotCap),
+		titleLocks:   make(map[string]chan struct{}),
+		itemMonitors: make(map[string]*itemMonitorState),
 	}
+}
+
+func (c *Coordinator) acquireTitleGate(ctx context.Context, normTitle string) (func(), error) {
+	if normTitle == "" {
+		return func() {}, nil
+	}
+	for {
+		c.titleMu.Lock()
+		ch, busy := c.titleLocks[normTitle]
+		if !busy {
+			ch = make(chan struct{})
+			c.titleLocks[normTitle] = ch
+			c.titleMu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					c.titleMu.Lock()
+					delete(c.titleLocks, normTitle)
+					close(ch)
+					c.titleMu.Unlock()
+				})
+			}, nil
+		}
+		c.titleMu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (c *Coordinator) getItemMonitor(key string) *itemMonitorState {
+	c.monitorMu.Lock()
+	defer c.monitorMu.Unlock()
+	if c.itemMonitors == nil {
+		c.itemMonitors = make(map[string]*itemMonitorState)
+	}
+	st, ok := c.itemMonitors[key]
+	if !ok {
+		st = &itemMonitorState{epRefs: make(map[int]int)}
+		c.itemMonitors[key] = st
+	}
+	return st
 }
 
 // WaitRestores waits for any background temporary-monitor restores to finish.
@@ -241,10 +297,18 @@ func (c *Coordinator) performGrab(ctx context.Context, tok store.ReleaseToken) (
 		return nil, "", fmt.Errorf("%s is not configured", tok.Source)
 	}
 
-	// Establish the deadline before waiting for the grab slot so queued
-	// requests cannot pile up for multiples of GRAB_TIMEOUT.
+	// Establish the deadline before waiting for the title gate or grab slot so
+	// queued requests cannot pile up for multiples of GRAB_TIMEOUT.
 	grabCtx, cancel := context.WithTimeout(ctx, c.cfg.GrabTimeout)
 	defer cancel()
+
+	// Serialize distinct tokens sharing a normalized title BEFORE taking a grab
+	// slot so overlapping same-title SAB uploads never trigger HTTP 409.
+	releaseTitle, err := c.acquireTitleGate(grabCtx, normalizeName(tok.Title))
+	if err != nil {
+		return nil, "", fmt.Errorf("timed out waiting for title gate for %q: %w", tok.Title, err)
+	}
+	defer releaseTitle()
 
 	select {
 	case c.grabSlot <- struct{}{}:
@@ -286,7 +350,7 @@ func (c *Coordinator) performGrab(ctx context.Context, tok store.ReleaseToken) (
 		tok = refreshed
 		usedRefresh = true
 		c.store.Put(tok)
-	} else if tok.ArrItemID <= 0 {
+	} else if tok.ArrItemID <= 0 || (tok.Source == store.SourceSonarr && tok.Episode > 0 && tok.ArrEpisodeID <= 0) {
 		// Fast path for live RSS releases already cached in Arr: ensure the
 		// movie/series/episode exists first so POST /api/v3/release can grab
 		// directly with target IDs without triggering an indexer re-search.
@@ -341,7 +405,8 @@ func (c *Coordinator) performGrab(ctx context.Context, tok store.ReleaseToken) (
 	}
 
 	target := grabTarget(tok)
-	if tok.Source == store.SourceSonarr && tok.ArrItemID > 0 && tok.ArrEpisodeID == 0 && (tok.HasSeason || tok.FullSeason || tok.Season > 0) {
+	// Restrict season-wide episode overrides strictly to season packs (Episode == 0).
+	if tok.Source == store.SourceSonarr && tok.ArrItemID > 0 && tok.ArrEpisodeID == 0 && tok.Episode == 0 && (tok.FullSeason || tok.HasSeason || tok.Season > 0) {
 		if ids, err := client.SeasonEpisodeIDs(grabCtx, tok.ArrItemID, tok.Season); err == nil && len(ids) > 0 {
 			target.EpisodeIDs = ids
 		}
@@ -465,46 +530,39 @@ func (c *Coordinator) acquireTemporaryMonitor(ctx context.Context, client *arr.C
 		}
 	}
 	itemKey := fmt.Sprintf("%s:%d", tok.Source, tok.ArrItemID)
+	st := c.getItemMonitor(itemKey)
 
 	switch tok.Source {
 	case store.SourceRadarr:
+		st.mu.Lock()
+		defer st.mu.Unlock()
+
 		state, err := client.GetMovieState(ctx, tok.ArrItemID)
 		if err != nil || state == nil ||
 			state.Monitored == nil || state.HasFile == nil || *state.HasFile ||
 			!arr.HasTag(state.Tags, tagID) {
 			return nil, nil
 		}
-		c.monitorMu.Lock()
-		alreadyHeld := c.monitorRefs[itemKey] > 0
-		if *state.Monitored && !alreadyHeld {
-			c.monitorMu.Unlock()
+		if *state.Monitored && st.refs == 0 {
+			// User manually monitored this movie; do not touch it.
 			return nil, nil
 		}
-		c.monitorRefs[itemKey]++
-		c.monitorMu.Unlock()
-
-		if !alreadyHeld {
+		if st.refs == 0 {
 			if err := client.SetMovieMonitored(ctx, tok.ArrItemID, true); err != nil {
-				c.monitorMu.Lock()
-				c.monitorRefs[itemKey]--
-				if c.monitorRefs[itemKey] <= 0 {
-					delete(c.monitorRefs, itemKey)
-				}
-				c.monitorMu.Unlock()
 				return nil, fmt.Errorf("temp monitor radarr movie %d: %w", tok.ArrItemID, err)
 			}
 		}
+		st.refs++
+
 		var once sync.Once
 		return func() {
 			once.Do(func() {
-				c.monitorMu.Lock()
-				c.monitorRefs[itemKey]--
-				shouldRestore := c.monitorRefs[itemKey] <= 0
-				if shouldRestore {
-					delete(c.monitorRefs, itemKey)
+				st.mu.Lock()
+				defer st.mu.Unlock()
+				if st.refs > 0 {
+					st.refs--
 				}
-				c.monitorMu.Unlock()
-				if !shouldRestore {
+				if st.refs != 0 {
 					return
 				}
 				rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -516,6 +574,18 @@ func (c *Coordinator) acquireTemporaryMonitor(ctx context.Context, client *arr.C
 		}, nil
 
 	case store.SourceSonarr:
+		var epIDs []int
+		if tok.ArrEpisodeID > 0 {
+			epIDs = []int{tok.ArrEpisodeID}
+		} else if tok.Episode == 0 && (tok.FullSeason || tok.HasSeason || tok.Season > 0) {
+			if ids, err := client.SeasonEpisodeIDs(ctx, tok.ArrItemID, tok.Season); err == nil {
+				epIDs = ids
+			}
+		}
+
+		st.mu.Lock()
+		defer st.mu.Unlock()
+
 		state, err := client.GetSeriesState(ctx, tok.ArrItemID)
 		if err != nil || state == nil ||
 			state.Monitored == nil ||
@@ -523,44 +593,32 @@ func (c *Coordinator) acquireTemporaryMonitor(ctx context.Context, client *arr.C
 			!arr.HasTag(state.Tags, tagID) {
 			return nil, nil
 		}
-		c.monitorMu.Lock()
-		alreadyHeld := c.monitorRefs[itemKey] > 0
-		if *state.Monitored && !alreadyHeld {
-			c.monitorMu.Unlock()
+		if *state.Monitored && st.refs == 0 {
 			return nil, nil
 		}
-		c.monitorRefs[itemKey]++
-		c.monitorMu.Unlock()
 
-		var epIDs []int
-		if tok.ArrEpisodeID > 0 {
-			epIDs = []int{tok.ArrEpisodeID}
-		} else if tok.HasSeason || tok.FullSeason || tok.Season > 0 {
-			if ids, err := client.SeasonEpisodeIDs(ctx, tok.ArrItemID, tok.Season); err == nil {
-				epIDs = ids
-			}
-		}
-		if !alreadyHeld {
+		enabledSeries := false
+		if st.refs == 0 {
 			if err := client.SetSeriesMonitored(ctx, tok.ArrItemID, true); err != nil {
-				c.monitorMu.Lock()
-				c.monitorRefs[itemKey]--
-				if c.monitorRefs[itemKey] <= 0 {
-					delete(c.monitorRefs, itemKey)
-				}
-				c.monitorMu.Unlock()
 				return nil, fmt.Errorf("temp monitor sonarr series %d: %w", tok.ArrItemID, err)
 			}
+			enabledSeries = true
 		}
-		if len(epIDs) > 0 {
-			if err := client.SetEpisodesMonitored(ctx, epIDs, true); err != nil {
-				c.monitorMu.Lock()
-				c.monitorRefs[itemKey]--
-				shouldRestore := c.monitorRefs[itemKey] <= 0
-				if shouldRestore {
-					delete(c.monitorRefs, itemKey)
-				}
-				c.monitorMu.Unlock()
-				if shouldRestore {
+
+		var toEnable []int
+		seenEp := make(map[int]bool, len(epIDs))
+		for _, id := range epIDs {
+			if id <= 0 || seenEp[id] {
+				continue
+			}
+			seenEp[id] = true
+			if st.epRefs[id] == 0 {
+				toEnable = append(toEnable, id)
+			}
+		}
+		if len(toEnable) > 0 {
+			if err := client.SetEpisodesMonitored(ctx, toEnable, true); err != nil {
+				if enabledSeries {
 					rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 					_ = client.SetSeriesMonitored(rCtx, tok.ArrItemID, false)
 					cancel()
@@ -568,28 +626,45 @@ func (c *Coordinator) acquireTemporaryMonitor(ctx context.Context, client *arr.C
 				return nil, fmt.Errorf("temp monitor sonarr episodes: %w", err)
 			}
 		}
+
+		st.refs++
+		heldEps := make([]int, 0, len(seenEp))
+		for id := range seenEp {
+			st.epRefs[id]++
+			heldEps = append(heldEps, id)
+		}
+
 		var once sync.Once
 		return func() {
 			once.Do(func() {
+				st.mu.Lock()
+				defer st.mu.Unlock()
+
 				rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				if len(epIDs) > 0 {
-					if err := client.SetEpisodesMonitored(rCtx, epIDs, false); err != nil {
+
+				var toDisable []int
+				for _, id := range heldEps {
+					if st.epRefs[id] > 0 {
+						st.epRefs[id]--
+					}
+					if st.epRefs[id] == 0 {
+						delete(st.epRefs, id)
+						toDisable = append(toDisable, id)
+					}
+				}
+				if len(toDisable) > 0 {
+					if err := client.SetEpisodesMonitored(rCtx, toDisable, false); err != nil {
 						c.log.Warn("failed restoring sonarr episodes monitored=false", "seriesId", tok.ArrItemID, "err", err)
 					}
 				}
-				c.monitorMu.Lock()
-				c.monitorRefs[itemKey]--
-				shouldRestore := c.monitorRefs[itemKey] <= 0
-				if shouldRestore {
-					delete(c.monitorRefs, itemKey)
+				if st.refs > 0 {
+					st.refs--
 				}
-				c.monitorMu.Unlock()
-				if !shouldRestore {
-					return
-				}
-				if err := client.SetSeriesMonitored(rCtx, tok.ArrItemID, false); err != nil {
-					c.log.Warn("failed restoring sonarr series monitored=false", "seriesId", tok.ArrItemID, "err", err)
+				if st.refs == 0 {
+					if err := client.SetSeriesMonitored(rCtx, tok.ArrItemID, false); err != nil {
+						c.log.Warn("failed restoring sonarr series monitored=false", "seriesId", tok.ArrItemID, "err", err)
+					}
 				}
 			})
 		}, nil
@@ -935,6 +1010,9 @@ func UnwrapAndValidateNZB(data []byte) ([]byte, string, bool) {
 	}
 
 	body = utf8FromBOM(body)
+	if len(body) > MaxNZBBytes {
+		return nil, "oversized", false
+	}
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil, "empty", false
 	}
@@ -1024,6 +1102,8 @@ func UnwrapAndValidateNZB(data []byte) ([]byte, string, bool) {
 	return body, "", true
 }
 
+var reXMLDeclEncoding = regexp.MustCompile(`(?is)(<\?xml\b[^>]*\bencoding\s*=\s*)(["'])(?:utf-?16(?:le|be)?|unicode)(["'])`)
+
 func utf8FromBOM(b []byte) []byte {
 	switch {
 	case bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF}):
@@ -1038,9 +1118,26 @@ func utf8FromBOM(b []byte) []byte {
 		for i := range units {
 			units[i] = order.Uint16(b[2*i:])
 		}
-		return []byte(string(utf16.Decode(units)))
+		out := []byte(string(utf16.Decode(units)))
+		return rewriteUTF16Decl(out)
 	}
 	return b
+}
+
+func rewriteUTF16Decl(b []byte) []byte {
+	end := bytes.Index(b, []byte("?>"))
+	if end < 0 || end > 256 {
+		return b
+	}
+	prefix := b[:end+2]
+	if !reXMLDeclEncoding.Match(prefix) {
+		return b
+	}
+	rewritten := reXMLDeclEncoding.ReplaceAll(prefix, []byte(`${1}${2}UTF-8${3}`))
+	out := make([]byte, 0, len(rewritten)+len(b)-len(prefix))
+	out = append(out, rewritten...)
+	out = append(out, b[end+2:]...)
+	return out
 }
 
 func nzbCharsetReader(label string, input io.Reader) (io.Reader, error) {

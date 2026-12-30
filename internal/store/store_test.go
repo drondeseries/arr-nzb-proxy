@@ -288,3 +288,106 @@ func TestIndexerStatsWALPersistAnd24hWindow(t *testing.T) {
 		t.Fatalf("expected stats preserved across compaction: allTime=%+v last24h=%+v", snap3.SummaryAllTime, snap3.Summary24h)
 	}
 }
+
+func TestWALCheckpointPreventsDuplicateReplay(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.now = func() time.Time { return now }
+	st.Put(ReleaseToken{Source: SourceRadarr, GUID: "seed", IndexerID: 1, Title: "Seed"})
+	if err := st.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	st.RecordStat(StatEvent{Time: now, Kind: StatGrab, Source: SourceRadarr, IndexerID: 1, IndexerName: "IndexerA", Count: 1, Title: "One"})
+	if err := st.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	// Preserve a copy of state.wal before compaction removes it to simulate a crash
+	// between renaming state.json and unlinking state.wal.
+	walBytes, err := os.ReadFile(filepath.Join(dir, walFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, walFileName), walBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	snap := st2.StatsSnapshot()
+	if snap.SummaryAllTime.Grabs != 1 || snap.Summary24h.Grabs != 1 {
+		t.Fatalf("checkpoint failed to skip replayed WAL stat: allTime=%+v last24h=%+v", snap.SummaryAllTime, snap.Summary24h)
+	}
+}
+
+func TestWALUnterminatedValidJSONMarksSnapshotNeeded(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Put(ReleaseToken{Source: SourceRadarr, GUID: "seed", IndexerID: 1, Title: "Seed"})
+	if err := st.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	// Write a valid JSON object with no trailing newline into state.wal.
+	if err := os.WriteFile(filepath.Join(dir, walFileName), []byte(`{"seq":99,"op":"proxy_del","proxyDelKey":"radarr:999"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open failed on unterminated valid JSON WAL: %v", err)
+	}
+	if !st2.needSnapshot {
+		t.Fatalf("expected needSnapshot=true for unterminated final WAL record")
+	}
+	st2.Put(ReleaseToken{Source: SourceRadarr, GUID: "after", IndexerID: 1, Title: "After"})
+	if err := st2.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, walFileName)); !os.IsNotExist(err) {
+		t.Fatalf("expected Flush to compact and remove unterminated WAL, err=%v", err)
+	}
+	_ = st2.Close()
+}
+
+func TestInMemoryStoreDoesNotAccumulateWAL(t *testing.T) {
+	st, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Put(ReleaseToken{Source: SourceRadarr, GUID: "m1", IndexerID: 1, Title: "M1"})
+	st.RecordProxyAdded(SourceRadarr, 1)
+	st.RecordStat(StatEvent{Kind: StatSearch, Source: SourceRadarr, IndexerID: 1, IndexerName: "Idx", Count: 2})
+	if len(st.pendingWAL) != 0 {
+		t.Fatalf("expected empty pendingWAL for in-memory store, got %d", len(st.pendingWAL))
+	}
+}
+
+func TestBucketsPreserveOver10kEventsIn24h(t *testing.T) {
+	st, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Minute)
+	st.now = func() time.Time { return now }
+	for i := 0; i < 10500; i++ {
+		st.RecordStat(StatEvent{Time: now.Add(-time.Minute), Kind: StatSearch, Source: SourceRadarr, IndexerID: 1, IndexerName: "IndexerA", Count: 1})
+	}
+	snap := st.StatsSnapshot()
+	if snap.Summary24h.Searches != 10500 {
+		t.Fatalf("expected all 10500 searches retained in 24h buckets, got %d", snap.Summary24h.Searches)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"mime/multipart"
@@ -12,10 +13,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/drondeseries/arr-nzb-proxy/internal/arr"
 	"github.com/drondeseries/arr-nzb-proxy/internal/config"
@@ -853,5 +856,165 @@ func TestGrabOldTokenSkipsExpiredArrCacheAndPushesDirectly(t *testing.T) {
 	}
 	if stats := coord.Stats(); stats.PushGrabs != 1 {
 		t.Fatalf("expected PushGrabs=1, got %+v", stats)
+	}
+}
+
+func TestUTF16BOMRewritesXMLDeclaration(t *testing.T) {
+	src := `<?xml version="1.0" encoding="UTF-16"?><nzb><file subject="test"><groups><group>alt.binaries.test</group></groups><segments><segment bytes="1024" number="1">id1@test</segment></segments></file></nzb>`
+	encoded := utf16.Encode([]rune(src))
+	var buf bytes.Buffer
+	buf.Write([]byte{0xFF, 0xFE})
+	for _, u := range encoded {
+		var b [2]byte
+		binary.LittleEndian.PutUint16(b[:], u)
+		buf.Write(b[:])
+	}
+	clean, reason, ok := UnwrapAndValidateNZB(buf.Bytes())
+	if !ok {
+		t.Fatalf("expected UTF-16 BOM NZB valid, got reason=%q", reason)
+	}
+	if !strings.Contains(string(clean), `encoding="UTF-8"`) {
+		t.Fatalf("expected encoding rewritten to UTF-8, got %s", string(clean))
+	}
+}
+
+func TestSameTitleSABGrabsSerializeWithout409(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.ProxyAPIKey = "apikey"
+	cfg.SABAPIKey = "sabkey"
+	cfg.GrabMode = "sab"
+	cfg.GrabTimeout = 5 * time.Second
+
+	var coord *Coordinator
+	var active atomic.Int32
+	var maxActive atomic.Int32
+
+	arrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/downloadclient":
+			_ = json.NewEncoder(w).Encode([]arr.DownloadClient{{ID: 5, Name: "Arr NZB Proxy", Enable: true, Protocol: "usenet", Implementation: "Sabnzbd", Fields: []arr.DownloadClientField{{Name: "urlBase", Value: "/sab"}}}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/release":
+			cur := active.Add(1)
+			for {
+				prev := maxActive.Load()
+				if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			go func() {
+				time.Sleep(40 * time.Millisecond)
+				var buf bytes.Buffer
+				mw := multipart.NewWriter(&buf)
+				_ = mw.WriteField("mode", "addfile")
+				_ = mw.WriteField("apikey", "sabkey")
+				_ = mw.WriteField("nzbname", "Shared.Title.2026.1080p")
+				fw, _ := mw.CreateFormFile("name", "Shared.Title.2026.1080p.nzb")
+				_, _ = fw.Write([]byte(sampleNZB))
+				_ = mw.Close()
+
+				req := httptest.NewRequest(http.MethodPost, "/sab/api", &buf)
+				req.Header.Set("Content-Type", mw.FormDataContentType())
+				rr := httptest.NewRecorder()
+				coord.SABHandler().ServeHTTP(rr, req)
+				active.Add(-1)
+				if rr.Code != http.StatusOK {
+					t.Errorf("SAB addfile status=%d body=%s", rr.Code, rr.Body.String())
+				}
+			}()
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer arrSrv.Close()
+
+	st, _ := store.Open("")
+	radarr := arr.NewClient(arr.KindRadarr, config.ArrConfig{URL: arrSrv.URL, APIKey: "rk", DownloadClientID: 5}, cfg)
+	if _, err := radarr.EnsureDownloadClient(context.Background(), arr.RegisterOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	coord = NewCoordinator(cfg, radarr, nil, st, nil)
+
+	t1 := st.Put(store.ReleaseToken{Source: store.SourceRadarr, GUID: "same-1", IndexerID: 1, Title: "Shared.Title.2026.1080p", ArrItemID: 1})
+	t2 := st.Put(store.ReleaseToken{Source: store.SourceRadarr, GUID: "same-2", IndexerID: 2, Title: "Shared.Title.2026.1080p", ArrItemID: 1})
+
+	var wg sync.WaitGroup
+	for _, tok := range []store.ReleaseToken{t1, t2} {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			if _, _, err := coord.FetchNZB(context.Background(), id); err != nil {
+				t.Errorf("FetchNZB(%s) failed: %v", id, err)
+			}
+		}(tok.Token)
+	}
+	wg.Wait()
+	if maxActive.Load() > 1 {
+		t.Fatalf("expected same-title SAB grabs serialized, maxActive=%d", maxActive.Load())
+	}
+}
+
+func TestSingleEpisodeWithoutArrEpisodeIDDoesNotTargetWholeSeason(t *testing.T) {
+	bhDir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.ProxyAPIKey = "apikey"
+	cfg.GrabMode = "blackhole"
+	cfg.NZBFolder = bhDir
+	cfg.BlackholeDeleteAfterCapture = true
+	cfg.GrabTimeout = 5 * time.Second
+
+	var gotEpisodeID float64
+	var gotEpisodeIDsLen int
+
+	arrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/downloadclient":
+			_ = json.NewEncoder(w).Encode([]arr.DownloadClient{{ID: 9, Name: "Ether BH", Enable: true, Implementation: "UsenetBlackhole"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/episode":
+			_ = json.NewEncoder(w).Encode([]arr.Episode{
+				{ID: 101, SeriesID: 5, SeasonNumber: 1, EpisodeNumber: 1},
+				{ID: 105, SeriesID: 5, SeasonNumber: 1, EpisodeNumber: 5},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/release":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotEpisodeID, _ = body["episodeId"].(float64)
+			if arrIDs, ok := body["episodeIds"].([]any); ok {
+				gotEpisodeIDsLen = len(arrIDs)
+			}
+			go func() {
+				time.Sleep(20 * time.Millisecond)
+				_ = os.WriteFile(filepath.Join(bhDir, "Show.S01E05.1080p.nzb"), []byte(sampleNZB), 0o600)
+			}()
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer arrSrv.Close()
+
+	st, _ := store.Open("")
+	sonarr := arr.NewClient(arr.KindSonarr, config.ArrConfig{URL: arrSrv.URL, APIKey: "sk", DownloadClientID: 9}, cfg)
+	if _, err := sonarr.EnsureDownloadClient(context.Background(), arr.RegisterOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	coord := NewCoordinator(cfg, nil, sonarr, st, nil)
+
+	tok := st.Put(store.ReleaseToken{
+		Source:       store.SourceSonarr,
+		GUID:         "ep5-guid",
+		IndexerID:    1,
+		Title:        "Show.S01E05.1080p",
+		ArrItemID:    5,
+		ArrEpisodeID: 0,
+		Season:       1,
+		HasSeason:    true,
+		Episode:      5,
+	})
+	if _, _, err := coord.FetchNZB(context.Background(), tok.Token); err != nil {
+		t.Fatalf("FetchNZB failed: %v", err)
+	}
+	if int(gotEpisodeID) != 105 || gotEpisodeIDsLen != 1 {
+		t.Fatalf("expected single episodeId=105 len=1, got episodeId=%v len=%d", gotEpisodeID, gotEpisodeIDsLen)
 	}
 }
