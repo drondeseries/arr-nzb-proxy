@@ -456,3 +456,61 @@ func TestLegacySnapshotMigrationAndLegacyWALCheckpoint(t *testing.T) {
 		t.Fatalf("expected legacy WAL skipped after legacyWalDone=true, got allTime=%+v last24h=%+v", snap2.SummaryAllTime, snap2.Summary24h)
 	}
 }
+
+func TestHistoryOnlyDedupesAndResolvesToCanonicalToken(t *testing.T) {
+	st, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := st.Put(ReleaseToken{
+		Source:      SourceSonarr,
+		GUID:        "live-guid-1",
+		IndexerID:   1,
+		IndexerName: "IndexerA",
+		Title:       "Show.S01E05.1080p.WEB-DL",
+		DownloadURL: "https://indexer.example/get?id=1",
+	})
+
+	// Put and PutMany must not create a HistoryOnly indexerId=0 duplicate.
+	gotPut := st.Put(ReleaseToken{
+		Source:      SourceSonarr,
+		GUID:        "live-guid-1",
+		IndexerID:   0,
+		IndexerName: "IndexerA",
+		Title:       "Show.S01E05.1080p.WEB-DL",
+		HistoryOnly: true,
+	})
+	if gotPut.Token != live.Token || st.Count() != 1 {
+		t.Fatalf("expected Put to return canonical token with count=1, got token=%q count=%d", gotPut.Token, st.Count())
+	}
+
+	gotMany := st.PutMany([]ReleaseToken{{
+		Source:      SourceSonarr,
+		GUID:        "other-history-guid",
+		IndexerID:   0,
+		IndexerName: "IndexerA",
+		Title:       "show.s01e05.1080p.web-dl",
+		HistoryOnly: true,
+	}})
+	if len(gotMany) != 1 || gotMany[0].Token != live.Token || st.Count() != 1 {
+		t.Fatalf("expected PutMany to resolve case-insensitive title to canonical token, got %+v count=%d", gotMany, st.Count())
+	}
+
+	// Simulate a pre-existing legacy HistoryOnly duplicate already in the map.
+	legacy := ReleaseToken{
+		Token:       ComputeToken(SourceSonarr, 0, "live-guid-1"),
+		Source:      SourceSonarr,
+		GUID:        "live-guid-1",
+		IndexerID:   0,
+		Title:       "Show.S01E05.1080p.WEB-DL",
+		HistoryOnly: true,
+	}
+	st.mu.Lock()
+	st.tokens[legacy.Token] = legacy
+	st.mu.Unlock()
+
+	resolved := st.ResolveCanonical(legacy)
+	if resolved.Token != live.Token || resolved.IndexerID != 1 || resolved.HistoryOnly {
+		t.Fatalf("expected ResolveCanonical to return live token, got %+v", resolved)
+	}
+}

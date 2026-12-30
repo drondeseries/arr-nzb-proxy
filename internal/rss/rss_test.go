@@ -172,3 +172,48 @@ func TestAggregatorSanitizesRSSErrorStats(t *testing.T) {
 		t.Fatalf("expected sanitized error %q, got %q", "HTTP 429", stats.RadarrLastError)
 	}
 }
+
+func TestSyncSonarrHistorySkipsProxyOwnGrabs(t *testing.T) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	sonarrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/release":
+			_ = json.NewEncoder(w).Encode([]arr.Release{})
+		case "/api/v3/history":
+			_ = json.NewEncoder(w).Encode(arr.HistoryResponse{
+				Records: []arr.HistoryRecord{
+					{
+						ID: 1, SeriesID: 10, EpisodeID: 101, SourceTitle: "Proxy.Grab.By.NZO.S01E01",
+						EventType: "grabbed", DownloadID: "SABnzbd_nzo_abcdef123456", Date: now,
+						Data: map[string]any{"protocol": 1, "indexer": "IndexerA", "guid": "g-nzo"},
+					},
+					{
+						ID: 2, SeriesID: 10, EpisodeID: 102, SourceTitle: "Proxy.Grab.By.Client.S01E02",
+						EventType: "grabbed", Date: now,
+						Data: map[string]any{"protocol": 1, "indexer": "IndexerA", "guid": "g-dc", "downloadClientName": "Arr NZB Proxy"},
+					},
+					{
+						ID: 3, SeriesID: 10, EpisodeID: 103, SourceTitle: "External.User.Grab.S01E03",
+						EventType: "grabbed", DownloadID: "real-sab-999", Date: now,
+						Data: map[string]any{"protocol": 1, "indexer": "IndexerA", "indexerId": 1, "guid": "g-ext", "downloadClientName": "Main SAB"},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer sonarrSrv.Close()
+
+	cfg := config.Defaults()
+	cfg.ProxyAPIKey = "k"
+	sonarr := arr.NewClient(arr.KindSonarr, config.ArrConfig{URL: sonarrSrv.URL, APIKey: "sk", DownloadClientName: "Arr NZB Proxy"}, cfg)
+	st, _ := store.Open("")
+	agg := NewAggregator(nil, sonarr, st, time.Minute, false, 0, nil)
+	agg.Refresh(context.Background())
+
+	items, total := st.ListRSS([]int{5000}, 0, 10)
+	if total != 1 || len(items) != 1 || items[0].Title != "External.User.Grab.S01E03" {
+		t.Fatalf("expected only external grab ingested, got total=%d items=%+v", total, items)
+	}
+}

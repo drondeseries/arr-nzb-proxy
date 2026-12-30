@@ -259,6 +259,24 @@ func isUsenetHistoryProtocol(proto string) bool {
 	return p == "" || p == "usenet" || p == "1"
 }
 
+func isProxyOwnGrab(rec arr.HistoryRecord, client *arr.Client) bool {
+	if strings.HasPrefix(rec.DownloadID, "SABnzbd_nzo_") {
+		return true
+	}
+	if strings.HasPrefix(arr.HistoryDataString(rec.Data, "downloadId"), "SABnzbd_nzo_") {
+		return true
+	}
+	if client != nil {
+		if dcName := client.DownloadClientName(); dcName != "" {
+			if strings.EqualFold(strings.TrimSpace(arr.HistoryDataString(rec.Data, "downloadClientName")), dcName) ||
+				strings.EqualFold(strings.TrimSpace(arr.HistoryDataString(rec.Data, "downloadClient")), dcName) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (a *Aggregator) syncRadarrHistory(ctx context.Context) {
 	records, err := a.radarr.History(ctx, 100)
 	if err != nil {
@@ -271,6 +289,9 @@ func (a *Aggregator) syncRadarrHistory(ctx context.Context) {
 			continue
 		}
 		if !isUsenetHistoryProtocol(arr.HistoryDataString(rec.Data, "protocol")) {
+			continue
+		}
+		if isProxyOwnGrab(rec, a.radarr) {
 			continue
 		}
 		if strings.TrimSpace(rec.SourceTitle) == "" {
@@ -316,6 +337,9 @@ func (a *Aggregator) syncSonarrHistory(ctx context.Context) {
 			continue
 		}
 		if !isUsenetHistoryProtocol(arr.HistoryDataString(rec.Data, "protocol")) {
+			continue
+		}
+		if isProxyOwnGrab(rec, a.sonarr) {
 			continue
 		}
 		if strings.TrimSpace(rec.SourceTitle) == "" {

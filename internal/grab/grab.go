@@ -243,8 +243,10 @@ func (c *Coordinator) FetchNZB(ctx context.Context, token string) ([]byte, strin
 	if !ok {
 		return nil, "", ErrNotFound
 	}
+	tok = c.store.ResolveCanonical(tok)
+	cacheKey := tok.Token
 
-	if data, name, hit := c.getCached(token); hit {
+	if data, name, hit := c.getCached(cacheKey); hit {
 		c.cacheHits.Add(1)
 		if c.store != nil {
 			c.store.RecordStat(store.StatEvent{
@@ -259,9 +261,9 @@ func (c *Coordinator) FetchNZB(ctx context.Context, token string) ([]byte, strin
 		return data, name, nil
 	}
 
-	// Coalesce concurrent requests for the same token.
+	// Coalesce concurrent requests for the same canonical token.
 	c.inflightMu.Lock()
-	if call, exists := c.inflight[token]; exists {
+	if call, exists := c.inflight[cacheKey]; exists {
 		c.inflightMu.Unlock()
 		select {
 		case <-call.done:
@@ -271,12 +273,12 @@ func (c *Coordinator) FetchNZB(ctx context.Context, token string) ([]byte, strin
 		}
 	}
 	call := &inflightCall{done: make(chan struct{})}
-	c.inflight[token] = call
+	c.inflight[cacheKey] = call
 	c.inflightMu.Unlock()
 
 	defer func() {
 		c.inflightMu.Lock()
-		delete(c.inflight, token)
+		delete(c.inflight, cacheKey)
 		close(call.done)
 		c.inflightMu.Unlock()
 	}()
@@ -309,7 +311,7 @@ func (c *Coordinator) FetchNZB(ctx context.Context, token string) ([]byte, strin
 	}
 	call.data = data
 	call.filename = name
-	c.putCached(token, data, name)
+	c.putCached(cacheKey, data, name)
 	return data, name, nil
 }
 

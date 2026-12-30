@@ -424,6 +424,12 @@ func (s *Store) Put(tok ReleaseToken) ReleaseToken {
 	}
 
 	s.mu.Lock()
+	if tok.HistoryOnly {
+		if canon, ok := s.findCanonicalLocked(tok.Source, tok.GUID, tok.Title); ok {
+			s.mu.Unlock()
+			return canon
+		}
+	}
 	if existing, ok := s.tokens[tok.Token]; ok {
 		// Preserve richer metadata when updating from grab history.
 		if tok.HistoryOnly && !existing.HistoryOnly {
@@ -483,6 +489,7 @@ func (s *Store) PutMany(items []ReleaseToken) []ReleaseToken {
 	now := s.now().UTC()
 
 	s.mu.Lock()
+	wrote := false
 	for i, tok := range items {
 		if tok.Token == "" {
 			tok.Token = ComputeToken(tok.Source, tok.IndexerID, tok.GUID)
@@ -492,6 +499,12 @@ func (s *Store) PutMany(items []ReleaseToken) []ReleaseToken {
 		}
 		if tok.PubDate.IsZero() {
 			tok.PubDate = now
+		}
+		if tok.HistoryOnly {
+			if canon, ok := s.findCanonicalLocked(tok.Source, tok.GUID, tok.Title); ok {
+				out[i] = canon
+				continue
+			}
 		}
 		if existing, ok := s.tokens[tok.Token]; ok {
 			if tok.HistoryOnly && !existing.HistoryOnly {
@@ -535,13 +548,50 @@ func (s *Store) PutMany(items []ReleaseToken) []ReleaseToken {
 		s.tokens[tok.Token] = tok
 		s.rssOrder = nil
 		s.appendWALLocked(walEntry{Op: "put", Token: &tokCopy})
+		wrote = true
 		out[i] = tok
 	}
-	s.pruneLocked()
+	if wrote {
+		s.pruneLocked()
+	}
 	s.mu.Unlock()
 
-	s.scheduleFlush()
+	if wrote {
+		s.scheduleFlush()
+	}
 	return out
+}
+
+func (s *Store) findCanonicalLocked(source, guid, title string) (ReleaseToken, bool) {
+	normTitle := strings.ToLower(strings.TrimSpace(title))
+	for _, existing := range s.tokens {
+		if existing.HistoryOnly || existing.Source != source {
+			continue
+		}
+		if guid != "" && existing.GUID == guid {
+			return existing, true
+		}
+		if normTitle != "" && strings.ToLower(strings.TrimSpace(existing.Title)) == normTitle {
+			return existing, true
+		}
+	}
+	return ReleaseToken{}, false
+}
+
+// ResolveCanonical maps a legacy HistoryOnly duplicate token back to its live
+// canonical token (same source and GUID/title) so grabs hit the canonical
+// indexerId, downloadUrl, and 24h NZB cache.
+func (s *Store) ResolveCanonical(tok ReleaseToken) ReleaseToken {
+	if !tok.HistoryOnly {
+		return tok
+	}
+	s.mu.RLock()
+	canon, ok := s.findCanonicalLocked(tok.Source, tok.GUID, tok.Title)
+	s.mu.RUnlock()
+	if ok {
+		return canon
+	}
+	return tok
 }
 
 // Get retrieves a token by ID.

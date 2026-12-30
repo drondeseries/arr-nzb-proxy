@@ -216,6 +216,11 @@ func (c *Client) DownloadClientImpl() string {
 	return c.clientImpl
 }
 
+// DownloadClientName returns the configured dedicated download client name.
+func (c *Client) DownloadClientName() string {
+	return strings.TrimSpace(c.cfg.DownloadClientName)
+}
+
 // ProxyTagID returns the ensured proxy tag ID (0 if not yet resolved).
 func (c *Client) ProxyTagID() int {
 	c.mu.Lock()
@@ -386,6 +391,7 @@ type HistoryRecord struct {
 	EpisodeID   int            `json:"episodeId,omitempty"`
 	SourceTitle string         `json:"sourceTitle"`
 	EventType   string         `json:"eventType"`
+	DownloadID  string         `json:"downloadId,omitempty"`
 	Date        string         `json:"date"`
 	Data        map[string]any `json:"data,omitempty"`
 	Movie       *Movie         `json:"movie,omitempty"`

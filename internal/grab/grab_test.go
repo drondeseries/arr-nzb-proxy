@@ -1061,3 +1061,55 @@ func TestAcquireItemMonitorHonorsContextAndReleasesIdle(t *testing.T) {
 		t.Fatalf("expected idle item monitor entry removed, remaining=%d", remaining)
 	}
 }
+
+func TestLegacyHistoryOnlyTokenHitsCanonicalNZBCache(t *testing.T) {
+	dir := t.TempDir()
+	liveTok := store.ComputeToken(store.SourceSonarr, 1, "canon-guid")
+	legacyTok := store.ComputeToken(store.SourceSonarr, 0, "canon-guid")
+	state := map[string]any{
+		"tokens": map[string]any{
+			liveTok: map[string]any{
+				"token":       liveTok,
+				"source":      store.SourceSonarr,
+				"guid":        "canon-guid",
+				"indexerId":   1,
+				"indexerName": "IndexerA",
+				"title":       "Cached.Show.S01E01.1080p",
+				"historyOnly": false,
+			},
+			legacyTok: map[string]any{
+				"token":       legacyTok,
+				"source":      store.SourceSonarr,
+				"guid":        "canon-guid",
+				"indexerId":   0,
+				"indexerName": "IndexerA",
+				"title":       "Cached.Show.S01E01.1080p",
+				"historyOnly": true,
+			},
+		},
+		"proxyAddedItems": map[string]any{},
+	}
+	raw, _ := json.Marshal(state)
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.Defaults()
+	cfg.NZBCacheTTL = time.Hour
+	coord := NewCoordinator(cfg, nil, nil, st, nil)
+	coord.putCached(liveTok, []byte(sampleNZB), "Cached.Show.S01E01.1080p.nzb")
+
+	// Fetching the legacy HistoryOnly duplicate must transparently hit the canonical cache.
+	data, _, err := coord.FetchNZB(context.Background(), legacyTok)
+	if err != nil || string(data) != sampleNZB {
+		t.Fatalf("expected cache hit via legacy HistoryOnly token, err=%v", err)
+	}
+	if stats := coord.Stats(); stats.CacheHits != 1 || stats.Failures != 0 {
+		t.Fatalf("expected CacheHits=1 Failures=0, got %+v", stats)
+	}
+}
