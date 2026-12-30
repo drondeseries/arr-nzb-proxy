@@ -24,6 +24,16 @@ const (
 	// SourceSonarr identifies a release originating from Sonarr.
 	SourceSonarr = "sonarr"
 
+	// Stat event kinds tracked per upstream indexer.
+	StatSearch   = "search"
+	StatRSS      = "rss"
+	StatGrab     = "grab"
+	StatCacheHit = "cache_hit"
+	StatFailure  = "failure"
+
+	maxStatEvents = 10000
+	statWindow    = 24 * time.Hour
+
 	// MaxTokens bounds the number of persisted release tokens.
 	MaxTokens = 20000
 	// MaxAge bounds how long unseen tokens remain in the store.
@@ -98,9 +108,74 @@ func IsValidToken(token string) bool {
 	return true
 }
 
+// IndexerTotals holds all-time counters for one upstream Arr indexer.
+type IndexerTotals struct {
+	Source        string    `json:"source"`
+	IndexerID     int       `json:"indexerId"`
+	IndexerName   string    `json:"indexerName"`
+	Searches      int64     `json:"searches"`
+	SearchResults int64     `json:"searchResults"`
+	RSSReleases   int64     `json:"rssReleases"`
+	Grabs         int64     `json:"grabs"`
+	CacheHits     int64     `json:"cacheHits"`
+	Failures      int64     `json:"failures"`
+	LastGrabAt    time.Time `json:"lastGrabAt,omitempty"`
+	LastSeenAt    time.Time `json:"lastSeenAt,omitempty"`
+}
+
+// StatEvent records one per-indexer activity event for rolling 24h windows and recent grabs.
+type StatEvent struct {
+	Time        time.Time `json:"time"`
+	Kind        string    `json:"kind"`
+	Source      string    `json:"source"`
+	IndexerID   int       `json:"indexerId"`
+	IndexerName string    `json:"indexerName"`
+	Count       int64     `json:"count,omitempty"`
+	Title       string    `json:"title,omitempty"`
+}
+
+// WindowTotals summarizes counts across a time window.
+type WindowTotals struct {
+	Searches      int64 `json:"searches"`
+	SearchResults int64 `json:"searchResults"`
+	RSSReleases   int64 `json:"rssReleases"`
+	Grabs         int64 `json:"grabs"`
+	CacheHits     int64 `json:"cacheHits"`
+	Failures      int64 `json:"failures"`
+}
+
+// IndexerStatsView pairs rolling 24h counters with all-time totals for one indexer.
+type IndexerStatsView struct {
+	Source      string        `json:"source"`
+	IndexerID   int           `json:"indexerId"`
+	IndexerName string        `json:"indexerName"`
+	Last24h     WindowTotals  `json:"last24h"`
+	AllTime     IndexerTotals `json:"allTime"`
+}
+
+// RecentGrab represents a recent grab, cache hit, or failure event.
+type RecentGrab struct {
+	Time        time.Time `json:"time"`
+	Kind        string    `json:"kind"`
+	Source      string    `json:"source"`
+	IndexerID   int       `json:"indexerId"`
+	IndexerName string    `json:"indexerName"`
+	Title       string    `json:"title,omitempty"`
+}
+
+// StatsSnapshot is returned by Store.StatsSnapshot for /stats reporting.
+type StatsSnapshot struct {
+	Summary24h     WindowTotals       `json:"summary24h"`
+	SummaryAllTime WindowTotals       `json:"summaryAllTime"`
+	Indexers       []IndexerStatsView `json:"indexers"`
+	RecentGrabs    []RecentGrab       `json:"recentGrabs"`
+}
+
 type persistedState struct {
-	Tokens          map[string]ReleaseToken `json:"tokens"`
-	ProxyAddedItems map[string]time.Time    `json:"proxyAddedItems"`
+	Tokens          map[string]ReleaseToken  `json:"tokens"`
+	ProxyAddedItems map[string]time.Time     `json:"proxyAddedItems"`
+	IndexerStats    map[string]IndexerTotals `json:"indexerStats,omitempty"`
+	StatEvents      []StatEvent              `json:"statEvents,omitempty"`
 }
 
 type walEntry struct {
@@ -109,15 +184,18 @@ type walEntry struct {
 	ProxyAddKey  string        `json:"proxyAddKey,omitempty"`
 	ProxyAddedAt *time.Time    `json:"proxyAddedAt,omitempty"`
 	ProxyDelKey  string        `json:"proxyDelKey,omitempty"`
+	Stat         *StatEvent    `json:"stat,omitempty"`
 }
 
-// Store persists release tokens, RSS history, and proxy-added Arr items.
+// Store persists release tokens, RSS history, proxy-added Arr items, and per-indexer stats.
 type Store struct {
 	mu              sync.RWMutex
 	dir             string
 	now             func() time.Time
 	tokens          map[string]ReleaseToken
 	proxyAddedItems map[string]time.Time
+	indexerStats    map[string]IndexerTotals
+	statEvents      []StatEvent
 	rssOrder        []string
 	pendingWAL      []walEntry
 
@@ -151,6 +229,7 @@ func OpenWithOptions(dir string, maxTokens int, maxAge time.Duration) (*Store, e
 		now:             time.Now,
 		tokens:          make(map[string]ReleaseToken),
 		proxyAddedItems: make(map[string]time.Time),
+		indexerStats:    make(map[string]IndexerTotals),
 		maxTokens:       maxTokens,
 		maxAge:          maxAge,
 	}
@@ -187,12 +266,19 @@ func (s *Store) load() error {
 		if st.ProxyAddedItems != nil {
 			s.proxyAddedItems = st.ProxyAddedItems
 		}
+		if st.IndexerStats != nil {
+			s.indexerStats = st.IndexerStats
+		}
+		if len(st.StatEvents) > 0 {
+			s.statEvents = st.StatEvents
+		}
 	}
 
 	if err := s.replayWAL(); err != nil {
 		return err
 	}
 	s.pruneLocked()
+	s.pruneStatsLocked()
 	return nil
 }
 
@@ -238,6 +324,10 @@ func (s *Store) replayWAL() error {
 			case "proxy_del":
 				if entry.ProxyDelKey != "" {
 					delete(s.proxyAddedItems, entry.ProxyDelKey)
+				}
+			case "stat":
+				if entry.Stat != nil {
+					s.applyStatLocked(*entry.Stat)
 				}
 			}
 		}
@@ -755,6 +845,8 @@ func (s *Store) compactLocked() error {
 	st := persistedState{
 		Tokens:          make(map[string]ReleaseToken, len(s.tokens)),
 		ProxyAddedItems: make(map[string]time.Time, len(s.proxyAddedItems)),
+		IndexerStats:    make(map[string]IndexerTotals, len(s.indexerStats)),
+		StatEvents:      make([]StatEvent, len(s.statEvents)),
 	}
 	for k, v := range s.tokens {
 		st.Tokens[k] = v
@@ -762,6 +854,10 @@ func (s *Store) compactLocked() error {
 	for k, v := range s.proxyAddedItems {
 		st.ProxyAddedItems[k] = v
 	}
+	for k, v := range s.indexerStats {
+		st.IndexerStats[k] = v
+	}
+	copy(st.StatEvents, s.statEvents)
 	s.mu.Unlock()
 
 	data, err := json.Marshal(st)
@@ -813,6 +909,188 @@ func (s *Store) compactLocked() error {
 	s.mu.Unlock()
 	s.lastErr = nil
 	return nil
+}
+
+// RecordStat records a per-indexer activity event, updates all-time counters
+// and the rolling 24h event window, and queues a WAL append without touching
+// the cached RSS token sort order.
+func (s *Store) RecordStat(ev StatEvent) {
+	if ev.Time.IsZero() {
+		ev.Time = s.now().UTC()
+	} else {
+		ev.Time = ev.Time.UTC()
+	}
+	if ev.Count <= 0 {
+		ev.Count = 1
+	}
+	ev.IndexerName = normalizeIndexerName(ev.IndexerID, ev.IndexerName)
+
+	evCopy := ev
+	s.mu.Lock()
+	s.applyStatLocked(ev)
+	s.pruneStatsLocked()
+	s.pendingWAL = append(s.pendingWAL, walEntry{Op: "stat", Stat: &evCopy})
+	s.mu.Unlock()
+
+	s.scheduleFlush()
+}
+
+func normalizeIndexerName(id int, name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed != "" {
+		return trimmed
+	}
+	return fmt.Sprintf("indexer-%d", id)
+}
+
+func statKey(source string, id int, name string) string {
+	return fmt.Sprintf("%s|%d|%s", source, id, normalizeIndexerName(id, name))
+}
+
+func (s *Store) applyStatLocked(ev StatEvent) {
+	if s.indexerStats == nil {
+		s.indexerStats = make(map[string]IndexerTotals)
+	}
+	key := statKey(ev.Source, ev.IndexerID, ev.IndexerName)
+	tot := s.indexerStats[key]
+	tot.Source = ev.Source
+	tot.IndexerID = ev.IndexerID
+	tot.IndexerName = normalizeIndexerName(ev.IndexerID, ev.IndexerName)
+	if ev.Time.After(tot.LastSeenAt) {
+		tot.LastSeenAt = ev.Time
+	}
+	switch ev.Kind {
+	case StatSearch:
+		tot.Searches++
+		tot.SearchResults += ev.Count
+	case StatRSS:
+		tot.RSSReleases += ev.Count
+	case StatGrab:
+		tot.Grabs += ev.Count
+		if ev.Time.After(tot.LastGrabAt) {
+			tot.LastGrabAt = ev.Time
+		}
+	case StatCacheHit:
+		tot.CacheHits += ev.Count
+		if ev.Time.After(tot.LastGrabAt) {
+			tot.LastGrabAt = ev.Time
+		}
+	case StatFailure:
+		tot.Failures += ev.Count
+	}
+	s.indexerStats[key] = tot
+	s.statEvents = append(s.statEvents, ev)
+}
+
+func (s *Store) pruneStatsLocked() {
+	cutoff := s.now().UTC().Add(-statWindow)
+	keep := 0
+	for _, ev := range s.statEvents {
+		if !ev.Time.Before(cutoff) {
+			s.statEvents[keep] = ev
+			keep++
+		}
+	}
+	s.statEvents = s.statEvents[:keep]
+	if len(s.statEvents) > maxStatEvents {
+		drop := len(s.statEvents) - maxStatEvents
+		s.statEvents = append([]StatEvent(nil), s.statEvents[drop:]...)
+	}
+}
+
+// StatsSnapshot computes rolling 24h and all-time per-indexer counters plus
+// up to 50 newest grab, cache-hit, and failure events.
+func (s *Store) StatsSnapshot() StatsSnapshot {
+	cutoff := s.now().UTC().Add(-statWindow)
+
+	s.mu.RLock()
+	var snap StatsSnapshot
+	winByKey := make(map[string]WindowTotals, len(s.indexerStats))
+	var recent []RecentGrab
+
+	for _, ev := range s.statEvents {
+		if ev.Time.Before(cutoff) {
+			continue
+		}
+		key := statKey(ev.Source, ev.IndexerID, ev.IndexerName)
+		w := winByKey[key]
+		switch ev.Kind {
+		case StatSearch:
+			w.Searches++
+			w.SearchResults += ev.Count
+			snap.Summary24h.Searches++
+			snap.Summary24h.SearchResults += ev.Count
+		case StatRSS:
+			w.RSSReleases += ev.Count
+			snap.Summary24h.RSSReleases += ev.Count
+		case StatGrab:
+			w.Grabs += ev.Count
+			snap.Summary24h.Grabs += ev.Count
+			recent = append(recent, RecentGrab{
+				Time: ev.Time, Kind: ev.Kind, Source: ev.Source,
+				IndexerID: ev.IndexerID, IndexerName: ev.IndexerName, Title: ev.Title,
+			})
+		case StatCacheHit:
+			w.CacheHits += ev.Count
+			snap.Summary24h.CacheHits += ev.Count
+			recent = append(recent, RecentGrab{
+				Time: ev.Time, Kind: ev.Kind, Source: ev.Source,
+				IndexerID: ev.IndexerID, IndexerName: ev.IndexerName, Title: ev.Title,
+			})
+		case StatFailure:
+			w.Failures += ev.Count
+			snap.Summary24h.Failures += ev.Count
+			recent = append(recent, RecentGrab{
+				Time: ev.Time, Kind: ev.Kind, Source: ev.Source,
+				IndexerID: ev.IndexerID, IndexerName: ev.IndexerName, Title: ev.Title,
+			})
+		}
+		winByKey[key] = w
+	}
+
+	snap.Indexers = make([]IndexerStatsView, 0, len(s.indexerStats))
+	for key, tot := range s.indexerStats {
+		snap.SummaryAllTime.Searches += tot.Searches
+		snap.SummaryAllTime.SearchResults += tot.SearchResults
+		snap.SummaryAllTime.RSSReleases += tot.RSSReleases
+		snap.SummaryAllTime.Grabs += tot.Grabs
+		snap.SummaryAllTime.CacheHits += tot.CacheHits
+		snap.SummaryAllTime.Failures += tot.Failures
+		snap.Indexers = append(snap.Indexers, IndexerStatsView{
+			Source:      tot.Source,
+			IndexerID:   tot.IndexerID,
+			IndexerName: tot.IndexerName,
+			Last24h:     winByKey[key],
+			AllTime:     tot,
+		})
+	}
+	s.mu.RUnlock()
+
+	sort.Slice(snap.Indexers, func(i, j int) bool {
+		a, b := snap.Indexers[i], snap.Indexers[j]
+		if a.Last24h.Grabs != b.Last24h.Grabs {
+			return a.Last24h.Grabs > b.Last24h.Grabs
+		}
+		if a.AllTime.Grabs != b.AllTime.Grabs {
+			return a.AllTime.Grabs > b.AllTime.Grabs
+		}
+		if a.Last24h.Searches != b.Last24h.Searches {
+			return a.Last24h.Searches > b.Last24h.Searches
+		}
+		if a.Source != b.Source {
+			return a.Source < b.Source
+		}
+		return a.IndexerName < b.IndexerName
+	})
+
+	sort.Slice(recent, func(i, j int) bool {
+		return recent[i].Time.After(recent[j].Time)
+	})
+	if len(recent) > 50 {
+		recent = recent[:50]
+	}
+	snap.RecentGrabs = recent
+	return snap
 }
 
 // Close cancels pending debounced flushes, waits for any active flush, and compacts state.json if dirty or a WAL exists.

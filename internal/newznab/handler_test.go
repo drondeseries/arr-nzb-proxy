@@ -226,3 +226,52 @@ func TestParseTVQueryStripsAirDate(t *testing.T) {
 		t.Fatalf("got (%q, %d, %d), want (\"Daily Show\", -1, 0)", title, s, ep)
 	}
 }
+
+func TestStatsEndpointAuthAndBreakdown(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.ProxyAPIKey = "secret"
+	st, _ := store.Open("")
+	grabber := grab.NewCoordinator(cfg, nil, nil, st, nil)
+	h := NewHandler(cfg, nil, nil, st, grabber, nil)
+
+	st.RecordStat(store.StatEvent{Kind: store.StatSearch, Source: store.SourceRadarr, IndexerID: 1, IndexerName: "IndexerA", Count: 5})
+	st.RecordStat(store.StatEvent{Kind: store.StatGrab, Source: store.SourceRadarr, IndexerID: 1, IndexerName: "IndexerA", Count: 1, Title: "Sample.Movie"})
+
+	mux := http.NewServeMux()
+	h.Register(mux)
+
+	// Unauthenticated must be 401.
+	rrNoAuth := httptest.NewRecorder()
+	mux.ServeHTTP(rrNoAuth, httptest.NewRequest(http.MethodGet, "/stats", nil))
+	if rrNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without apikey, got %d", rrNoAuth.Code)
+	}
+
+	// Authenticated via query param.
+	rrQuery := httptest.NewRecorder()
+	mux.ServeHTTP(rrQuery, httptest.NewRequest(http.MethodGet, "/stats?apikey=secret", nil))
+	if rrQuery.Code != http.StatusOK {
+		t.Fatalf("expected 200 with ?apikey=, got %d", rrQuery.Code)
+	}
+
+	// Authenticated via X-Api-Key header.
+	reqHdr := httptest.NewRequest(http.MethodGet, "/stats", nil)
+	reqHdr.Header.Set("X-Api-Key", "secret")
+	rrHdr := httptest.NewRecorder()
+	mux.ServeHTTP(rrHdr, reqHdr)
+	if rrHdr.Code != http.StatusOK {
+		t.Fatalf("expected 200 with X-Api-Key, got %d", rrHdr.Code)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rrHdr.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("invalid /stats JSON: %v", err)
+	}
+	indexers, ok := payload["indexers"].([]any)
+	if !ok || len(indexers) != 1 {
+		t.Fatalf("expected 1 indexer in /stats, got %+v", payload)
+	}
+	recents, ok := payload["recentGrabs"].([]any)
+	if !ok || len(recents) != 1 {
+		t.Fatalf("expected 1 recent grab in /stats, got %+v", payload)
+	}
+}

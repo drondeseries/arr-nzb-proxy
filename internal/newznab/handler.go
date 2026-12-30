@@ -61,11 +61,49 @@ func (h *Handler) SetRSSStatsFunc(fn func() any) {
 	h.rssStats.Store(fn)
 }
 
-// Register mounts /api, /api/, and /healthz onto mux.
+// Register mounts /api, /api/, /healthz, and /stats onto mux.
 func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api", h.ServeAPI)
 	mux.HandleFunc("/api/", h.ServeAPI)
 	mux.HandleFunc("/healthz", h.ServeHealth)
+	mux.HandleFunc("/stats", h.ServeStats)
+}
+
+// ServeStats returns authenticated per-indexer rolling 24h and all-time stats.
+func (h *Handler) ServeStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "method not allowed"})
+		return
+	}
+	apiKey := strings.TrimSpace(r.URL.Query().Get("apikey"))
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(r.Header.Get("X-Api-Key"))
+	}
+	if !secureEqual(apiKey, h.cfg.ProxyAPIKey) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "unauthorized"})
+		return
+	}
+
+	snap := h.store.StatsSnapshot()
+	resp := map[string]any{
+		"tokens":         h.store.Count(),
+		"summary24h":     snap.Summary24h,
+		"summaryAllTime": snap.SummaryAllTime,
+		"indexers":       snap.Indexers,
+		"recentGrabs":    snap.RecentGrabs,
+	}
+	if h.grabber != nil {
+		resp["grabs"] = h.grabber.Stats()
+	}
+	if fn, ok := h.rssStats.Load().(func() any); ok && fn != nil {
+		resp["rss"] = fn()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 // ServeHealth returns a lightweight JSON health response.
@@ -340,7 +378,9 @@ func (h *Handler) searchRadarr(ctx context.Context, tmdbID int64, imdbID, query 
 			DownloadURL: rel.DownloadURL,
 		})
 	}
-	return h.store.PutMany(tokens), nil
+	saved := h.store.PutMany(tokens)
+	recordBatchStats(h.store, store.StatSearch, store.SourceRadarr, saved)
+	return saved, nil
 }
 
 func (h *Handler) searchSonarr(ctx context.Context, tvdbID int64, imdbID string, tmdbID int64, query string, season, ep int) ([]store.ReleaseToken, error) {
@@ -426,7 +466,33 @@ func (h *Handler) searchSonarr(ctx context.Context, tvdbID int64, imdbID string,
 			DownloadURL:  rel.DownloadURL,
 		})
 	}
-	return h.store.PutMany(tokens), nil
+	saved := h.store.PutMany(tokens)
+	recordBatchStats(h.store, store.StatSearch, store.SourceSonarr, saved)
+	return saved, nil
+}
+
+func recordBatchStats(st *store.Store, kind, source string, tokens []store.ReleaseToken) {
+	if st == nil || len(tokens) == 0 {
+		return
+	}
+	type idxKey struct {
+		id   int
+		name string
+	}
+	counts := make(map[idxKey]int64)
+	for _, tok := range tokens {
+		k := idxKey{id: tok.IndexerID, name: tok.IndexerName}
+		counts[k]++
+	}
+	for k, n := range counts {
+		st.RecordStat(store.StatEvent{
+			Kind:        kind,
+			Source:      source,
+			IndexerID:   k.id,
+			IndexerName: k.name,
+			Count:       n,
+		})
+	}
 }
 
 func (h *Handler) baseURL(r *http.Request) string {

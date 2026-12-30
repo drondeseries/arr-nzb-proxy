@@ -151,6 +151,7 @@ func (a *Aggregator) syncRadarrRSS(ctx context.Context) {
 		})
 	}
 	a.store.PutMany(batch)
+	a.recordRSSStats(store.SourceRadarr, batch)
 	a.mu.Lock()
 	a.stats.RadarrCount = len(batch)
 	a.stats.RadarrLastRefresh = time.Now().UTC().Format(time.RFC3339)
@@ -205,12 +206,36 @@ func (a *Aggregator) syncSonarrRSS(ctx context.Context) {
 		})
 	}
 	a.store.PutMany(batch)
+	a.recordRSSStats(store.SourceSonarr, batch)
 	a.mu.Lock()
 	a.stats.SonarrCount = len(batch)
 	a.stats.SonarrLastRefresh = time.Now().UTC().Format(time.RFC3339)
 	a.stats.SonarrLastError = ""
 	a.mu.Unlock()
 	a.log.Info("rss feed refreshed", "source", "sonarr", "count", len(batch))
+}
+
+func (a *Aggregator) recordRSSStats(source string, batch []store.ReleaseToken) {
+	if a.store == nil || len(batch) == 0 {
+		return
+	}
+	type idxKey struct {
+		id   int
+		name string
+	}
+	counts := make(map[idxKey]int64)
+	for _, tok := range batch {
+		counts[idxKey{id: tok.IndexerID, name: tok.IndexerName}]++
+	}
+	for k, n := range counts {
+		a.store.RecordStat(store.StatEvent{
+			Kind:        store.StatRSS,
+			Source:      source,
+			IndexerID:   k.id,
+			IndexerName: k.name,
+			Count:       n,
+		})
+	}
 }
 
 func parseReleaseTime(raw string, ageMinutes float64) time.Time {

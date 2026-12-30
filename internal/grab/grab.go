@@ -148,6 +148,16 @@ func (c *Coordinator) FetchNZB(ctx context.Context, token string) ([]byte, strin
 
 	if data, name, hit := c.getCached(token); hit {
 		c.cacheHits.Add(1)
+		if c.store != nil {
+			c.store.RecordStat(store.StatEvent{
+				Kind:        store.StatCacheHit,
+				Source:      tok.Source,
+				IndexerID:   tok.IndexerID,
+				IndexerName: tok.IndexerName,
+				Count:       1,
+				Title:       tok.Title,
+			})
+		}
 		return data, name, nil
 	}
 
@@ -176,8 +186,28 @@ func (c *Coordinator) FetchNZB(ctx context.Context, token string) ([]byte, strin
 	data, name, err := c.performGrab(ctx, tok)
 	if err != nil {
 		c.failures.Add(1)
+		if c.store != nil {
+			c.store.RecordStat(store.StatEvent{
+				Kind:        store.StatFailure,
+				Source:      tok.Source,
+				IndexerID:   tok.IndexerID,
+				IndexerName: tok.IndexerName,
+				Count:       1,
+				Title:       tok.Title,
+			})
+		}
 		call.err = err
 		return nil, "", err
+	}
+	if c.store != nil {
+		c.store.RecordStat(store.StatEvent{
+			Kind:        store.StatGrab,
+			Source:      tok.Source,
+			IndexerID:   tok.IndexerID,
+			IndexerName: tok.IndexerName,
+			Count:       1,
+			Title:       tok.Title,
+		})
 	}
 	call.data = data
 	call.filename = name

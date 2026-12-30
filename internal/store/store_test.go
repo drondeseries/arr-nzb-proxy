@@ -220,3 +220,71 @@ func TestListRSSOrderCacheInvalidationAndPagination(t *testing.T) {
 		t.Fatalf("expected Newest first after cache invalidation, got total=%d items=%+v", total, pageNew)
 	}
 }
+
+func TestIndexerStatsWALPersistAnd24hWindow(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.now = func() time.Time { return now }
+
+	// Seed snapshot first so subsequent stats write incrementally to state.wal.
+	st.Put(ReleaseToken{Source: SourceRadarr, GUID: "seed", IndexerID: 1, Title: "Seed"})
+	if err := st.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Old event (>24h ago) stays in AllTime but drops from Last24h.
+	st.RecordStat(StatEvent{Time: now.Add(-25 * time.Hour), Kind: StatGrab, Source: SourceRadarr, IndexerID: 1, IndexerName: "IndexerA", Count: 1, Title: "Old.Movie"})
+	st.RecordStat(StatEvent{Time: now.Add(-2 * time.Minute), Kind: StatSearch, Source: SourceRadarr, IndexerID: 1, IndexerName: "IndexerA", Count: 12})
+	st.RecordStat(StatEvent{Time: now.Add(-time.Minute), Kind: StatGrab, Source: SourceRadarr, IndexerID: 1, IndexerName: "IndexerA", Count: 1, Title: "Recent.Movie"})
+	st.RecordStat(StatEvent{Time: now, Kind: StatRSS, Source: SourceSonarr, IndexerID: 2, IndexerName: "IndexerB", Count: 40})
+	if err := st.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen without closing to test WAL replay of stat events.
+	st.flushMu.Lock()
+	st.closed = true
+	if st.flushTimer != nil {
+		st.flushTimer.Stop()
+	}
+	st.flushMu.Unlock()
+
+	st2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st2.now = func() time.Time { return now }
+
+	snap := st2.StatsSnapshot()
+	if snap.SummaryAllTime.Grabs != 2 || snap.Summary24h.Grabs != 1 {
+		t.Fatalf("expected allTime=2 grabs and last24h=1 grab, got allTime=%+v last24h=%+v", snap.SummaryAllTime, snap.Summary24h)
+	}
+	if snap.Summary24h.Searches != 1 || snap.Summary24h.SearchResults != 12 || snap.Summary24h.RSSReleases != 40 {
+		t.Fatalf("unexpected 24h summary: %+v", snap.Summary24h)
+	}
+	if len(snap.RecentGrabs) != 1 || snap.RecentGrabs[0].Title != "Recent.Movie" {
+		t.Fatalf("unexpected recent grabs: %+v", snap.RecentGrabs)
+	}
+	if len(snap.Indexers) != 2 || snap.Indexers[0].IndexerName != "IndexerA" {
+		t.Fatalf("expected IndexerA sorted first, got %+v", snap.Indexers)
+	}
+	if err := st2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reload after compaction into state.json.
+	st3, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st3.Close()
+	snap3 := st3.StatsSnapshot()
+	if snap3.SummaryAllTime.Grabs != 2 || snap3.Summary24h.RSSReleases != 40 {
+		t.Fatalf("expected stats preserved across compaction: allTime=%+v last24h=%+v", snap3.SummaryAllTime, snap3.Summary24h)
+	}
+}

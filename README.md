@@ -149,6 +149,7 @@ See [`docker-compose.example.yml`](docker-compose.example.yml) if you prefer con
 - `GET /api?t=caps|movie|tvsearch|search|get` — Standard Newznab API
 - `GET|POST /sab/api` — Built-in SABnzbd receiver (`version`, `get_config`, `fullstatus`, `queue`, `history`, `addfile`)
 - `GET /healthz` — JSON health check (returns `503` with `ready: false` while initializing, `status: "degraded"` on persistence flush errors, plus `tokens`, `grabs`, and `rss` telemetry; wired into Docker `HEALTHCHECK`)
+- `GET /stats?apikey=<PROXY_API_KEY>` (or `X-Api-Key` header) — Authenticated per-indexer rolling 24h and all-time stats (`searches`, `searchResults`, `rssReleases`, `grabs`, `cacheHits`, `failures`, and `recentGrabs`)
 - On cold boot, `arr-nzb-proxy` waits up to 60s for Radarr/Sonarr `/api/v3/system/status` before bootstrapping and registering the SAB client (fails fast on `401`/`403`).
 
 ## GitHub Actions
