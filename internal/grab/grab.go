@@ -33,6 +33,8 @@ const (
 	MaxNZBBytes = 50 << 20
 	// MaxNZBCacheBytes caps in-memory retained NZB bytes to prevent unbounded RAM use.
 	MaxNZBCacheBytes = 128 << 20
+	// arrReleaseCacheWindow stays slightly under Arr's 30-minute in-memory release cache TTL.
+	arrReleaseCacheWindow = 29 * time.Minute
 )
 
 // ErrNotFound indicates the requested token does not exist in the store.
@@ -100,6 +102,10 @@ type Coordinator struct {
 	waiterMu sync.Mutex
 	waiters  []*waiter
 
+	monitorMu   sync.Mutex
+	monitorRefs map[string]int
+	restoreWG   sync.WaitGroup
+
 	cacheHits        atomic.Int64
 	inCacheGrabs     atomic.Int64
 	pushGrabs        atomic.Int64
@@ -117,15 +123,21 @@ func NewCoordinator(cfg config.Config, radarr, sonarr *arr.Client, st *store.Sto
 		slotCap = 4
 	}
 	return &Coordinator{
-		cfg:      cfg,
-		radarr:   radarr,
-		sonarr:   sonarr,
-		store:    st,
-		log:      log,
-		cache:    make(map[string]cacheEntry),
-		inflight: make(map[string]*inflightCall),
-		grabSlot: make(chan struct{}, slotCap),
+		cfg:         cfg,
+		radarr:      radarr,
+		sonarr:      sonarr,
+		store:       st,
+		log:         log,
+		cache:       make(map[string]cacheEntry),
+		inflight:    make(map[string]*inflightCall),
+		grabSlot:    make(chan struct{}, slotCap),
+		monitorRefs: make(map[string]int),
 	}
+}
+
+// WaitRestores waits for any background temporary-monitor restores to finish.
+func (c *Coordinator) WaitRestores() {
+	c.restoreWG.Wait()
 }
 
 // Stats returns a snapshot of cumulative grab telemetry counters.
@@ -286,6 +298,48 @@ func (c *Coordinator) performGrab(ctx context.Context, tok store.ReleaseToken) (
 		}
 	}
 
+	// Skip Try #1 when the token is older than Arr's 30-minute memory cache
+	// and we already have a saved downloadUrl for Tier #2 release/push.
+	if !usedRefresh && tok.DownloadURL != "" && !tok.SeenAt.IsZero() && time.Since(tok.SeenAt) >= arrReleaseCacheWindow {
+		restore, pushErr := c.tryPushRelease(grabCtx, client, &tok)
+		if pushErr == nil {
+			c.log.Info("arr release grabbed via direct saved downloadUrl push", "source", tok.Source, "title", tok.Title)
+			if restore != nil {
+				c.restoreWG.Add(1)
+				go func() {
+					defer c.restoreWG.Done()
+					restore()
+				}()
+			}
+			data, name, capErr := c.awaitCapture(grabCtx, w, useBlackhole, bhSnap, tok.Title)
+			if capErr == nil {
+				c.pushGrabs.Add(1)
+			}
+			return data, name, capErr
+		}
+		if restore != nil {
+			restore()
+		}
+		c.log.Info("direct saved downloadUrl push fell back to refresh", "source", tok.Source, "title", tok.Title, "err", pushErr)
+
+		refreshed, refreshErr := c.refreshRelease(grabCtx, client, tok)
+		if refreshErr != nil {
+			return nil, "", fmt.Errorf("%w (refresh failed: %v)", pushErr, refreshErr)
+		}
+		if retryErr := client.GrabReleaseWithTarget(grabCtx, refreshed.GUID, refreshed.IndexerID, grabTarget(refreshed)); retryErr != nil {
+			return nil, "", retryErr
+		}
+		tok = refreshed
+		usedRefresh = true
+		c.store.Put(tok)
+
+		data, name, capErr := c.awaitCapture(grabCtx, w, useBlackhole, bhSnap, tok.Title)
+		if capErr == nil {
+			c.refreshFallbacks.Add(1)
+		}
+		return data, name, capErr
+	}
+
 	target := grabTarget(tok)
 	if tok.Source == store.SourceSonarr && tok.ArrItemID > 0 && tok.ArrEpisodeID == 0 && (tok.HasSeason || tok.FullSeason || tok.Season > 0) {
 		if ids, err := client.SeasonEpisodeIDs(grabCtx, tok.ArrItemID, tok.Season); err == nil && len(ids) > 0 {
@@ -301,20 +355,24 @@ func (c *Coordinator) performGrab(ctx context.Context, tok store.ReleaseToken) (
 
 		// Try #2: fast saved downloadUrl push via Arr /api/v3/release/push (zero indexer re-search).
 		if tok.DownloadURL != "" {
-			if ensured, ensureErr := c.ensureArrItem(grabCtx, client, tok); ensureErr == nil && ensured.ArrItemID > 0 {
-				tok = ensured
-				c.store.Put(tok)
-			}
-			pushErr := c.withTemporaryMonitor(grabCtx, client, tok, func() error {
-				return client.PushRelease(grabCtx, tok.Title, tok.DownloadURL, tok.PubDate, tok.IndexerID, tok.IndexerName, tok.Size)
-			})
+			restore, pushErr := c.tryPushRelease(grabCtx, client, &tok)
 			if pushErr == nil {
 				c.log.Info("arr release grabbed via saved downloadUrl push", "source", tok.Source, "title", tok.Title)
+				if restore != nil {
+					c.restoreWG.Add(1)
+					go func() {
+						defer c.restoreWG.Done()
+						restore()
+					}()
+				}
 				data, name, capErr := c.awaitCapture(grabCtx, w, useBlackhole, bhSnap, tok.Title)
 				if capErr == nil {
 					c.pushGrabs.Add(1)
 				}
 				return data, name, capErr
+			}
+			if restore != nil {
+				restore()
 			}
 			c.log.Info("saved downloadUrl push fell back to refresh", "source", tok.Source, "title", tok.Title, "err", pushErr)
 		}
@@ -378,12 +436,27 @@ func (c *Coordinator) awaitCapture(ctx context.Context, w *waiter, useBlackhole 
 	}
 }
 
-// withTemporaryMonitor briefly sets monitored=true on a strictly proxy-owned,
-// unmonitored, file-less item so Arr's /api/v3/release/push approves the grab,
-// and always restores monitored=false in a defer on a fresh background context.
-func (c *Coordinator) withTemporaryMonitor(ctx context.Context, client *arr.Client, tok store.ReleaseToken, fn func() error) error {
+// tryPushRelease ensures the target Arr item exists, briefly enables monitoring
+// using a ref-counted guard for strictly proxy-owned unmonitored file-less items,
+// and submits the saved downloadUrl to Arr's /api/v3/release/push.
+// The returned restore func (when non-nil) decrements the ref count and restores
+// monitored=false when the last overlapping grab completes.
+func (c *Coordinator) tryPushRelease(ctx context.Context, client *arr.Client, tok *store.ReleaseToken) (func(), error) {
+	if ensured, ensureErr := c.ensureArrItem(ctx, client, *tok); ensureErr == nil && ensured.ArrItemID > 0 {
+		*tok = ensured
+		c.store.Put(*tok)
+	}
+	restore, err := c.acquireTemporaryMonitor(ctx, client, *tok)
+	if err != nil {
+		return nil, err
+	}
+	pushErr := client.PushRelease(ctx, tok.Title, tok.DownloadURL, tok.PubDate, tok.IndexerID, tok.IndexerName, tok.Size)
+	return restore, pushErr
+}
+
+func (c *Coordinator) acquireTemporaryMonitor(ctx context.Context, client *arr.Client, tok store.ReleaseToken) (func(), error) {
 	if tok.ArrItemID <= 0 {
-		return fn()
+		return nil, nil
 	}
 	tagID := client.ProxyTagID()
 	if tagID <= 0 {
@@ -391,51 +464,113 @@ func (c *Coordinator) withTemporaryMonitor(ctx context.Context, client *arr.Clie
 			tagID = id
 		}
 	}
+	itemKey := fmt.Sprintf("%s:%d", tok.Source, tok.ArrItemID)
 
 	switch tok.Source {
 	case store.SourceRadarr:
 		state, err := client.GetMovieState(ctx, tok.ArrItemID)
-		if err == nil && state != nil &&
-			state.Monitored != nil && !*state.Monitored &&
-			state.HasFile != nil && !*state.HasFile &&
-			arr.HasTag(state.Tags, tagID) {
+		if err != nil || state == nil ||
+			state.Monitored == nil || state.HasFile == nil || *state.HasFile ||
+			!arr.HasTag(state.Tags, tagID) {
+			return nil, nil
+		}
+		c.monitorMu.Lock()
+		alreadyHeld := c.monitorRefs[itemKey] > 0
+		if *state.Monitored && !alreadyHeld {
+			c.monitorMu.Unlock()
+			return nil, nil
+		}
+		c.monitorRefs[itemKey]++
+		c.monitorMu.Unlock()
+
+		if !alreadyHeld {
 			if err := client.SetMovieMonitored(ctx, tok.ArrItemID, true); err != nil {
-				return fmt.Errorf("temp monitor radarr movie %d: %w", tok.ArrItemID, err)
+				c.monitorMu.Lock()
+				c.monitorRefs[itemKey]--
+				if c.monitorRefs[itemKey] <= 0 {
+					delete(c.monitorRefs, itemKey)
+				}
+				c.monitorMu.Unlock()
+				return nil, fmt.Errorf("temp monitor radarr movie %d: %w", tok.ArrItemID, err)
 			}
-			defer func() {
+		}
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				c.monitorMu.Lock()
+				c.monitorRefs[itemKey]--
+				shouldRestore := c.monitorRefs[itemKey] <= 0
+				if shouldRestore {
+					delete(c.monitorRefs, itemKey)
+				}
+				c.monitorMu.Unlock()
+				if !shouldRestore {
+					return
+				}
 				rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				if err := client.SetMovieMonitored(rCtx, tok.ArrItemID, false); err != nil {
 					c.log.Warn("failed restoring radarr movie monitored=false", "movieId", tok.ArrItemID, "err", err)
 				}
-			}()
-		}
+			})
+		}, nil
+
 	case store.SourceSonarr:
 		state, err := client.GetSeriesState(ctx, tok.ArrItemID)
-		if err == nil && state != nil &&
-			state.Monitored != nil && !*state.Monitored &&
-			state.Statistics != nil && state.Statistics.EpisodeFileCount != nil && *state.Statistics.EpisodeFileCount == 0 &&
-			arr.HasTag(state.Tags, tagID) {
-			var epIDs []int
-			if tok.ArrEpisodeID > 0 {
-				epIDs = []int{tok.ArrEpisodeID}
-			} else if tok.HasSeason || tok.FullSeason || tok.Season > 0 {
-				if ids, err := client.SeasonEpisodeIDs(ctx, tok.ArrItemID, tok.Season); err == nil {
-					epIDs = ids
-				}
+		if err != nil || state == nil ||
+			state.Monitored == nil ||
+			state.Statistics == nil || state.Statistics.EpisodeFileCount == nil || *state.Statistics.EpisodeFileCount != 0 ||
+			!arr.HasTag(state.Tags, tagID) {
+			return nil, nil
+		}
+		c.monitorMu.Lock()
+		alreadyHeld := c.monitorRefs[itemKey] > 0
+		if *state.Monitored && !alreadyHeld {
+			c.monitorMu.Unlock()
+			return nil, nil
+		}
+		c.monitorRefs[itemKey]++
+		c.monitorMu.Unlock()
+
+		var epIDs []int
+		if tok.ArrEpisodeID > 0 {
+			epIDs = []int{tok.ArrEpisodeID}
+		} else if tok.HasSeason || tok.FullSeason || tok.Season > 0 {
+			if ids, err := client.SeasonEpisodeIDs(ctx, tok.ArrItemID, tok.Season); err == nil {
+				epIDs = ids
 			}
+		}
+		if !alreadyHeld {
 			if err := client.SetSeriesMonitored(ctx, tok.ArrItemID, true); err != nil {
-				return fmt.Errorf("temp monitor sonarr series %d: %w", tok.ArrItemID, err)
+				c.monitorMu.Lock()
+				c.monitorRefs[itemKey]--
+				if c.monitorRefs[itemKey] <= 0 {
+					delete(c.monitorRefs, itemKey)
+				}
+				c.monitorMu.Unlock()
+				return nil, fmt.Errorf("temp monitor sonarr series %d: %w", tok.ArrItemID, err)
 			}
-			if len(epIDs) > 0 {
-				if err := client.SetEpisodesMonitored(ctx, epIDs, true); err != nil {
+		}
+		if len(epIDs) > 0 {
+			if err := client.SetEpisodesMonitored(ctx, epIDs, true); err != nil {
+				c.monitorMu.Lock()
+				c.monitorRefs[itemKey]--
+				shouldRestore := c.monitorRefs[itemKey] <= 0
+				if shouldRestore {
+					delete(c.monitorRefs, itemKey)
+				}
+				c.monitorMu.Unlock()
+				if shouldRestore {
 					rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 					_ = client.SetSeriesMonitored(rCtx, tok.ArrItemID, false)
 					cancel()
-					return fmt.Errorf("temp monitor sonarr episodes: %w", err)
 				}
+				return nil, fmt.Errorf("temp monitor sonarr episodes: %w", err)
 			}
-			defer func() {
+		}
+		var once sync.Once
+		return func() {
+			once.Do(func() {
 				rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				if len(epIDs) > 0 {
@@ -443,13 +578,23 @@ func (c *Coordinator) withTemporaryMonitor(ctx context.Context, client *arr.Clie
 						c.log.Warn("failed restoring sonarr episodes monitored=false", "seriesId", tok.ArrItemID, "err", err)
 					}
 				}
+				c.monitorMu.Lock()
+				c.monitorRefs[itemKey]--
+				shouldRestore := c.monitorRefs[itemKey] <= 0
+				if shouldRestore {
+					delete(c.monitorRefs, itemKey)
+				}
+				c.monitorMu.Unlock()
+				if !shouldRestore {
+					return
+				}
 				if err := client.SetSeriesMonitored(rCtx, tok.ArrItemID, false); err != nil {
 					c.log.Warn("failed restoring sonarr series monitored=false", "seriesId", tok.ArrItemID, "err", err)
 				}
-			}()
-		}
+			})
+		}, nil
 	}
-	return fn()
+	return nil, nil
 }
 
 func grabTarget(tok store.ReleaseToken) arr.GrabTarget {

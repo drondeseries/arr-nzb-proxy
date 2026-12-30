@@ -651,11 +651,18 @@ func (h *Handler) findEpisodeWithWait(ctx context.Context, seriesID, season, ep 
 	}
 	// Sonarr populates episodes asynchronously after POST /api/v3/series.
 	deadline := time.Now().Add(8 * time.Second)
+	backoffs := []time.Duration{150 * time.Millisecond, 250 * time.Millisecond, 350 * time.Millisecond}
+	attempt := 0
 	for time.Now().Before(deadline) {
+		wait := 500 * time.Millisecond
+		if attempt < len(backoffs) {
+			wait = backoffs[attempt]
+		}
+		attempt++
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(750 * time.Millisecond):
+		case <-time.After(wait):
 		}
 		episode, err = h.sonarr.FindEpisode(ctx, seriesID, season, ep)
 		if err != nil || episode != nil {

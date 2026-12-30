@@ -567,6 +567,7 @@ func TestGrabExpiredCacheUsesSavedDownloadURLPushWithoutReSearch(t *testing.T) {
 	if pushCount.Load() != 1 || getReleaseCount.Load() != 0 {
 		t.Fatalf("expected 1 push and 0 re-searches, got push=%d get=%d", pushCount.Load(), getReleaseCount.Load())
 	}
+	coord.WaitRestores()
 	mu.Lock()
 	defer mu.Unlock()
 	if monitored || len(monitorHistory) != 2 || !monitorHistory[0] || monitorHistory[1] {
@@ -766,5 +767,91 @@ func TestBlackholeModeRemainsSerialized(t *testing.T) {
 	coordSAB := NewCoordinator(cfg, nil, nil, nil, nil)
 	if cap(coordSAB.grabSlot) != 4 {
 		t.Fatalf("expected grabSlot cap=4 in sab mode, got %d", cap(coordSAB.grabSlot))
+	}
+}
+
+func TestGrabOldTokenSkipsExpiredArrCacheAndPushesDirectly(t *testing.T) {
+	bhDir := t.TempDir()
+	cfg := config.Defaults()
+	cfg.ProxyAPIKey = "apikey"
+	cfg.GrabMode = "blackhole"
+	cfg.NZBFolder = bhDir
+	cfg.BlackholeDeleteAfterCapture = true
+	cfg.GrabTimeout = 5 * time.Second
+
+	var mu sync.Mutex
+	monitored := false
+	var releasePostCount, pushCount atomic.Int32
+
+	arrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/downloadclient":
+			_ = json.NewEncoder(w).Encode([]arr.DownloadClient{{ID: 9, Name: "Ether BH", Enable: true, Implementation: "UsenetBlackhole"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/tag":
+			_ = json.NewEncoder(w).Encode([]arr.Tag{{ID: 1, Label: "arr-nzb-proxy"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/movie/42":
+			mu.Lock()
+			m := map[string]any{"id": 42, "title": "Old Movie", "monitored": monitored, "hasFile": false, "tags": []int{1}}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(m)
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v3/movie/42":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			val, _ := body["monitored"].(bool)
+			mu.Lock()
+			monitored = val
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(body)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/release":
+			releasePostCount.Add(1)
+			http.Error(w, "must skip expired Arr cache for old token", http.StatusInternalServerError)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/release/push":
+			pushCount.Add(1)
+			go func() {
+				time.Sleep(20 * time.Millisecond)
+				_ = os.WriteFile(filepath.Join(bhDir, "Old.Movie.2026.1080p.nzb"), []byte(sampleNZB), 0o600)
+			}()
+			_ = json.NewEncoder(w).Encode([]arr.PushDecision{{Approved: true, Rejected: false}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer arrSrv.Close()
+
+	st, _ := store.Open("")
+	radarr := arr.NewClient(arr.KindRadarr, config.ArrConfig{URL: arrSrv.URL, APIKey: "rk", DownloadClientID: 9}, cfg)
+	if _, err := radarr.EnsureDownloadClient(context.Background(), arr.RegisterOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	coord := NewCoordinator(cfg, radarr, nil, st, nil)
+
+	tok := st.Put(store.ReleaseToken{
+		Source:      store.SourceRadarr,
+		GUID:        "old-guid",
+		IndexerID:   4,
+		IndexerName: "PrivateIdx",
+		Title:       "Old.Movie.2026.1080p",
+		ArrItemID:   42,
+		DownloadURL: "https://indexer.example/get?id=old-1",
+		SeenAt:      time.Now().UTC().Add(-35 * time.Minute),
+	})
+	data, _, err := coord.FetchNZB(context.Background(), tok.Token)
+	if err != nil {
+		t.Fatalf("FetchNZB failed: %v", err)
+	}
+	if string(data) != sampleNZB {
+		t.Fatalf("unexpected NZB content")
+	}
+	if releasePostCount.Load() != 0 || pushCount.Load() != 1 {
+		t.Fatalf("expected direct push with 0 cache misses, got releasePost=%d push=%d", releasePostCount.Load(), pushCount.Load())
+	}
+	coord.WaitRestores()
+	mu.Lock()
+	defer mu.Unlock()
+	if monitored {
+		t.Fatalf("expected movie restored to monitored=false")
+	}
+	if stats := coord.Stats(); stats.PushGrabs != 1 {
+		t.Fatalf("expected PushGrabs=1, got %+v", stats)
 	}
 }

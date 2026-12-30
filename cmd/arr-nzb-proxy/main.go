@@ -203,6 +203,7 @@ func main() {
 	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutCtx)
+	grabber.WaitRestores()
 }
 
 func newLogger(level string) *slog.Logger {

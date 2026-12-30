@@ -152,6 +152,16 @@ type releaseFlight struct {
 
 // NewClient constructs a Radarr or Sonarr v3 client.
 func NewClient(kind string, arrCfg config.ArrConfig, globalCfg config.Config) *Client {
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.MaxIdleConns = 32
+	tr.MaxIdleConnsPerHost = 16
+	tr.IdleConnTimeout = 90 * time.Second
+
 	return &Client{
 		kind:      kind,
 		baseURL:   strings.TrimRight(strings.TrimSpace(arrCfg.URL), "/"),
@@ -159,7 +169,8 @@ func NewClient(kind string, arrCfg config.ArrConfig, globalCfg config.Config) *C
 		cfg:       arrCfg,
 		globalCfg: globalCfg,
 		httpClient: &http.Client{
-			Timeout: 90 * time.Second,
+			Timeout:   90 * time.Second,
+			Transport: tr,
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
