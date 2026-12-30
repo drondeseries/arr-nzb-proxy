@@ -217,3 +217,12 @@ func TestHealthzIncludesGrabsAndRSSTelemetry(t *testing.T) {
 		t.Fatalf("expected starting/ready=false, got %+v", startPayload)
 	}
 }
+
+func TestParseTVQueryStripsAirDate(t *testing.T) {
+	if title, s, ep := parseTVQuery("Quotidien 2026.12.28"); title != "Quotidien" || s != -1 || ep != 0 {
+		t.Fatalf("got (%q, %d, %d), want (\"Quotidien\", -1, 0)", title, s, ep)
+	}
+	if title, s, ep := parseTVQuery("Daily Show 2026-12-28"); title != "Daily Show" || s != -1 || ep != 0 {
+		t.Fatalf("got (%q, %d, %d), want (\"Daily Show\", -1, 0)", title, s, ep)
+	}
+}

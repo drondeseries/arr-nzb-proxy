@@ -81,10 +81,14 @@ func pollBlackholeOnce(dir string, snap map[string]fileMeta, tracker *stabilityT
 	}
 	fullPath := filepath.Join(dir, preferred)
 	data, ok := readRegularBounded(fullPath, MaxNZBBytes)
-	if !ok || !IsValidNZB(data) {
+	if !ok {
 		return nil, "", false
 	}
-	return data, fullPath, true
+	cleanData, _, valid := UnwrapAndValidateNZB(data)
+	if !valid {
+		return nil, "", false
+	}
+	return cleanData, fullPath, true
 }
 
 func readRegularBounded(path string, maxBytes int64) ([]byte, bool) {

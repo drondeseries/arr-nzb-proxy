@@ -138,34 +138,36 @@ func (c *Coordinator) handleSABAddFile(w http.ResponseWriter, r *http.Request) {
 		writeSABJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"status": false, "error": "NZB exceeds 50 MiB limit"})
 		return
 	}
-	if !IsValidNZB(data) {
-		writeSABJSON(w, http.StatusBadRequest, map[string]any{"status": false, "error": "invalid NZB XML"})
-		return
-	}
-
 	rawName := strings.TrimSpace(r.FormValue("nzbname"))
 	if rawName == "" && hdr != nil {
 		rawName = hdr.Filename
 	}
 	safeName := safeNZBFilename(rawName, "release")
 
+	cleanData, reason, ok := UnwrapAndValidateNZB(data)
+	if !ok {
+		c.log.Warn("SAB addfile rejected: invalid NZB", "name", safeName, "bytes", len(data), "reason", reason)
+		writeSABJSON(w, http.StatusBadRequest, map[string]any{"status": false, "error": "invalid NZB XML"})
+		return
+	}
+
 	// Correlate using the original Unicode release name BEFORE ASCII filename
 	// sanitization so titles like "Amélie.2001.1080p" match their waiter.
 	wtr, ok := c.claimSABWaiter(rawName)
 	if !ok {
-		c.log.Warn("SAB addfile rejected: no matching in-flight waiter", "name", safeName, "bytes", len(data))
+		c.log.Warn("SAB addfile rejected: no matching in-flight waiter", "name", safeName, "bytes", len(cleanData))
 		writeSABJSON(w, http.StatusConflict, map[string]any{"status": false, "error": "no matching active grab"})
 		return
 	}
 
 	if c.cfg.SaveNZBsToFolder && strings.TrimSpace(c.cfg.NZBFolder) != "" {
-		if err := writeNZBToFolder(c.cfg.NZBFolder, safeName, data); err != nil {
+		if err := writeNZBToFolder(c.cfg.NZBFolder, safeName, cleanData); err != nil {
 			c.log.Warn("failed saving SAB NZB copy to folder", "folder", c.cfg.NZBFolder, "name", safeName, "err", err)
 		}
 	}
 
-	c.sendSABWaiter(wtr, safeName, data)
-	c.log.Debug("SAB addfile captured NZB", "name", safeName, "bytes", len(data))
+	c.sendSABWaiter(wtr, safeName, cleanData)
+	c.log.Debug("SAB addfile captured NZB", "name", safeName, "bytes", len(cleanData))
 
 	var idBuf [8]byte
 	_, _ = rand.Read(idBuf[:])

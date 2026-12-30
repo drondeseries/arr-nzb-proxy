@@ -1,7 +1,9 @@
 package grab
 
 import (
+	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -216,6 +218,33 @@ func TestGrabRefusesWithoutDedicatedDownloadClient(t *testing.T) {
 func TestIsValidNZBStructuralValidation(t *testing.T) {
 	if !IsValidNZB([]byte(sampleNZB)) {
 		t.Fatalf("expected valid NZB to pass")
+	}
+	// Real-world Latin-1 encoded NZB with unescaped '&', Latin-1 byte 0xe9, and HTML entity &nbsp;.
+	latin1 := []byte("<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><nzb><file subject=\"Tom & Jerry Caf\xe9 &nbsp;\"><groups><group>alt.binaries.test</group></groups><segments><segment bytes=\"1024\" number=\"1\">id1@test</segment></segments></file></nzb>")
+	if _, reason, ok := UnwrapAndValidateNZB(latin1); !ok {
+		t.Fatalf("expected latin-1/entity NZB to pass, got reason=%q", reason)
+	}
+	// UTF-8 BOM prefix.
+	bomNZB := append([]byte{0xEF, 0xBB, 0xBF}, []byte(sampleNZB)...)
+	if clean, reason, ok := UnwrapAndValidateNZB(bomNZB); !ok || bytes.HasPrefix(clean, []byte{0xEF, 0xBB, 0xBF}) {
+		t.Fatalf("expected UTF-8 BOM NZB unwrapped cleanly, ok=%v reason=%q", ok, reason)
+	}
+	// Gzip-compressed NZB.
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write([]byte(sampleNZB))
+	_ = gw.Close()
+	if clean, reason, ok := UnwrapAndValidateNZB(gzBuf.Bytes()); !ok || string(clean) != sampleNZB {
+		t.Fatalf("expected gzipped NZB unwrapped cleanly, ok=%v reason=%q", ok, reason)
+	}
+	// Zip-wrapped NZB.
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	zf, _ := zw.Create("release.nzb")
+	_, _ = zf.Write([]byte(sampleNZB))
+	_ = zw.Close()
+	if clean, reason, ok := UnwrapAndValidateNZB(zipBuf.Bytes()); !ok || string(clean) != sampleNZB {
+		t.Fatalf("expected zipped NZB unwrapped cleanly, ok=%v reason=%q", ok, reason)
 	}
 	for _, bad := range []string{
 		`<nzb></nzb>`,

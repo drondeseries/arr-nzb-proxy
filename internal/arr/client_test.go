@@ -530,3 +530,21 @@ func TestWaitForReadyRetriesAndFailsFastOnAuth(t *testing.T) {
 		t.Fatalf("expected immediate fail on 401, got attempts=%d elapsed=%v", authAttempts.Load(), time.Since(start))
 	}
 }
+
+func TestDoJSONRedactsAPIKeyInHTTPError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"message":"http://proxy:8090/sab/api?mode=addfile\u0026apikey=secret123\u0026output=json"}`, http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	global := config.Defaults()
+	global.ProxyAPIKey = "k"
+	c := NewClient(KindRadarr, config.ArrConfig{URL: srv.URL, APIKey: "rk"}, global)
+	err := c.doJSON(context.Background(), http.MethodGet, "/api/v3/test", nil, nil)
+	if err == nil {
+		t.Fatalf("expected error")
+	}
+	if strings.Contains(err.Error(), "secret123") || !strings.Contains(err.Error(), "apikey=[REDACTED]") {
+		t.Fatalf("expected apikey redacted in HTTPError, got %q", err.Error())
+	}
+}

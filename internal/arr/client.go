@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -1793,6 +1794,7 @@ type GrabTarget struct {
 	MovieID      int
 	SeriesID     int
 	EpisodeID    int
+	EpisodeIDs   []int
 	SeasonNumber int
 	HasSeason    bool
 }
@@ -1828,6 +1830,11 @@ func (c *Client) GrabReleaseWithTarget(ctx context.Context, guid string, indexer
 		if target.EpisodeID > 0 {
 			payload["episodeId"] = target.EpisodeID
 			payload["episodeIds"] = []int{target.EpisodeID}
+		} else if len(target.EpisodeIDs) > 0 {
+			payload["episodeIds"] = target.EpisodeIDs
+			if target.HasSeason {
+				payload["seasonNumber"] = target.SeasonNumber
+			}
 		} else if target.HasSeason {
 			payload["seasonNumber"] = target.SeasonNumber
 		}
@@ -1865,6 +1872,8 @@ func filterUsenet(in []Release) []Release {
 	return out
 }
 
+var reRedactAPIKey = regexp.MustCompile(`(?i)(apikey=)[^&\\\s"'\],}]+`)
+
 func (c *Client) doJSON(ctx context.Context, method, path string, body any, out any) error {
 	var reader io.Reader
 	if body != nil {
@@ -1900,6 +1909,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, out 
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := strings.TrimSpace(string(respBody))
+		msg = reRedactAPIKey.ReplaceAllString(msg, "${1}[REDACTED]")
 		if len(msg) > 300 {
 			msg = msg[:300]
 		}

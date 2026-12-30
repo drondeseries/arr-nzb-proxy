@@ -521,6 +521,7 @@ func secureEqual(a, b string) bool {
 var (
 	reSeasonEp   = regexp.MustCompile(`(?i)\s+S(\d{1,2})\s*E(\d{1,3})\b`)
 	reSeasonOnly = regexp.MustCompile(`(?i)\s+S(\d{1,2})\b`)
+	reAirDate    = regexp.MustCompile(`\s+(?:19|20)\d{2}[.\-/]\d{2}[.\-/]\d{2}\b`)
 	reRes2160    = regexp.MustCompile(`(?i)\b(2160p|4k|uhd)\b`)
 	reRes1080    = regexp.MustCompile(`(?i)\b1080p\b`)
 	reRes720     = regexp.MustCompile(`(?i)\b720p\b`)
@@ -570,6 +571,9 @@ func parseTVQuery(raw string) (title string, season, ep int) {
 		title = strings.TrimSpace(raw[:m[0]])
 		season, _ = strconv.Atoi(raw[m[2]:m[3]])
 		return title, season, 0
+	}
+	if m := reAirDate.FindStringSubmatchIndex(raw); m != nil && m[0] > 0 {
+		return strings.TrimSpace(raw[:m[0]]), -1, 0
 	}
 	return raw, -1, 0
 }

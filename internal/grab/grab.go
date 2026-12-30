@@ -1,9 +1,12 @@
 package grab
 
 import (
+	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
@@ -17,6 +20,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/drondeseries/arr-nzb-proxy/internal/arr"
 	"github.com/drondeseries/arr-nzb-proxy/internal/config"
@@ -251,7 +256,14 @@ func (c *Coordinator) performGrab(ctx context.Context, tok store.ReleaseToken) (
 		}
 	}
 
-	if err := client.GrabReleaseWithTarget(grabCtx, tok.GUID, tok.IndexerID, grabTarget(tok)); err != nil {
+	target := grabTarget(tok)
+	if tok.Source == store.SourceSonarr && tok.ArrItemID > 0 && tok.ArrEpisodeID == 0 && (tok.HasSeason || tok.FullSeason || tok.Season > 0) {
+		if ids, err := client.SeasonEpisodeIDs(grabCtx, tok.ArrItemID, tok.Season); err == nil && len(ids) > 0 {
+			target.EpisodeIDs = ids
+		}
+	}
+
+	if err := client.GrabReleaseWithTarget(grabCtx, tok.GUID, tok.IndexerID, target); err != nil {
 		// Retry ONLY when Arr confirms its release cache missed.
 		if !arr.IsStaleReleaseError(err) {
 			return nil, "", err
@@ -470,6 +482,8 @@ func (c *Coordinator) ensureArrItem(ctx context.Context, client *arr.Client, tok
 			if ep != nil {
 				tok.ArrEpisodeID = ep.ID
 			}
+		} else if added && tok.Episode == 0 && (tok.HasSeason || tok.FullSeason || tok.Season > 0) {
+			_, _ = c.waitSeasonEpisodeIDs(ctx, client, tok.ArrItemID, tok.Season, added)
 		}
 		return tok, nil
 	default:
@@ -677,14 +691,84 @@ func (c *Coordinator) putCached(token string, data []byte, filename string) {
 	c.cacheBytes += int64(len(data))
 }
 
-// IsValidNZB structurally parses data as XML, verifies the root element is <nzb>,
-// rejects non-whitespace trailing/leading data outside the root, and requires at
-// least one <nzb>/<file>/<segments>/<segment> element with a non-empty message ID.
+// IsValidNZB reports whether data is (or unwraps to) a valid NZB XML document.
 func IsValidNZB(data []byte) bool {
-	if len(data) == 0 || len(data) > MaxNZBBytes {
-		return false
+	_, _, ok := UnwrapAndValidateNZB(data)
+	return ok
+}
+
+// UnwrapAndValidateNZB unwraps gzip/zip/BOM wrappers, decodes UTF-16 to UTF-8,
+// and structurally validates the NZB XML document using tolerant settings
+// matching Ether's own NZB parser (Strict=false, HTML entities, Latin-1/cp1252).
+// On failure it returns a short sanitized reason without echoing body content.
+func UnwrapAndValidateNZB(data []byte) ([]byte, string, bool) {
+	if len(data) == 0 {
+		return nil, "empty", false
 	}
-	dec := xml.NewDecoder(bytes.NewReader(data))
+	if len(data) > MaxNZBBytes {
+		return nil, "oversized", false
+	}
+
+	body := data
+	if len(body) >= 2 && body[0] == 0x1f && body[1] == 0x8b {
+		gz, err := gzip.NewReader(bytes.NewReader(body))
+		if err != nil {
+			return nil, "gunzip error", false
+		}
+		unpacked, err := io.ReadAll(io.LimitReader(gz, MaxNZBBytes+1))
+		_ = gz.Close()
+		if err != nil {
+			return nil, "gunzip error", false
+		}
+		if len(unpacked) > MaxNZBBytes {
+			return nil, "oversized", false
+		}
+		body = unpacked
+	}
+
+	if len(body) >= 4 && bytes.Equal(body[:4], []byte("PK\x03\x04")) {
+		zr, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))
+		if err != nil {
+			return nil, "invalid zip", false
+		}
+		var pick *zip.File
+		for _, f := range zr.File {
+			if strings.EqualFold(filepath.Ext(f.Name), ".nzb") {
+				pick = f
+				break
+			}
+		}
+		if pick == nil && len(zr.File) == 1 {
+			pick = zr.File[0]
+		}
+		if pick == nil {
+			return nil, "invalid zip", false
+		}
+		rc, err := pick.Open()
+		if err != nil {
+			return nil, "invalid zip", false
+		}
+		unpacked, err := io.ReadAll(io.LimitReader(rc, MaxNZBBytes+1))
+		_ = rc.Close()
+		if err != nil {
+			return nil, "invalid zip", false
+		}
+		if len(unpacked) > MaxNZBBytes {
+			return nil, "oversized", false
+		}
+		body = unpacked
+	}
+
+	body = utf8FromBOM(body)
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil, "empty", false
+	}
+
+	dec := xml.NewDecoder(bytes.NewReader(body))
+	dec.Strict = false
+	dec.Entity = xml.HTMLEntity
+	dec.CharsetReader = nzbCharsetReader
+
 	var rootSeen, inFile, inSegments, inSegment, hasValidSegment bool
 	var depth int
 	var segText strings.Builder
@@ -694,7 +778,7 @@ func IsValidNZB(data []byte) bool {
 			break
 		}
 		if err != nil {
-			return false
+			return nil, "xml parse error", false
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
@@ -702,7 +786,7 @@ func IsValidNZB(data []byte) bool {
 			switch depth {
 			case 0:
 				if rootSeen || name != "nzb" {
-					return false
+					return nil, "non-nzb root", false
 				}
 				rootSeen = true
 			case 1:
@@ -722,7 +806,10 @@ func IsValidNZB(data []byte) bool {
 			depth++
 		case xml.CharData:
 			if depth == 0 && len(bytes.TrimSpace(t)) > 0 {
-				return false
+				if rootSeen {
+					return nil, "trailing non-xml", false
+				}
+				return nil, "non-nzb root", false
 			}
 			if inSegment && depth == 4 {
 				segText.Write(t)
@@ -750,7 +837,58 @@ func IsValidNZB(data []byte) bool {
 			}
 		}
 	}
-	return rootSeen && depth == 0 && hasValidSegment
+	if !rootSeen {
+		return nil, "non-nzb root", false
+	}
+	if depth != 0 {
+		return nil, "xml parse error", false
+	}
+	if !hasValidSegment {
+		return nil, "missing segments", false
+	}
+	return body, "", true
+}
+
+func utf8FromBOM(b []byte) []byte {
+	switch {
+	case bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF}):
+		return b[3:]
+	case len(b) >= 2 && (b[0] == 0xFF && b[1] == 0xFE || b[0] == 0xFE && b[1] == 0xFF):
+		order := binary.ByteOrder(binary.LittleEndian)
+		if b[0] == 0xFE {
+			order = binary.BigEndian
+		}
+		b = b[2:]
+		units := make([]uint16, len(b)/2)
+		for i := range units {
+			units[i] = order.Uint16(b[2*i:])
+		}
+		return []byte(string(utf16.Decode(units)))
+	}
+	return b
+}
+
+func nzbCharsetReader(label string, input io.Reader) (io.Reader, error) {
+	switch strings.ToLower(strings.TrimSpace(label)) {
+	case "utf-8", "utf8", "us-ascii", "ascii", "", "utf-16", "utf-16le", "utf-16be", "unicode":
+		return input, nil
+	case "iso-8859-1", "iso8859-1", "latin1", "latin-1", "iso-8859-15", "windows-1252", "cp1252":
+		b, err := io.ReadAll(input)
+		if err != nil {
+			return nil, err
+		}
+		if utf8.Valid(b) {
+			return bytes.NewReader(b), nil
+		}
+		var sb strings.Builder
+		sb.Grow(len(b) + len(b)/8)
+		for _, c := range b {
+			sb.WriteRune(rune(c))
+		}
+		return strings.NewReader(sb.String()), nil
+	default:
+		return nil, fmt.Errorf("unsupported charset %q", label)
+	}
 }
 
 func normalizeName(s string) string {
@@ -810,6 +948,33 @@ func (c *Coordinator) findEpisodeWithWait(ctx context.Context, client *arr.Clien
 		episode, err = client.FindEpisode(ctx, seriesID, season, ep)
 		if err != nil || episode != nil {
 			return episode, err
+		}
+	}
+	return nil, nil
+}
+
+func (c *Coordinator) waitSeasonEpisodeIDs(ctx context.Context, client *arr.Client, seriesID, season int, newlyAdded bool) ([]int, error) {
+	ids, err := client.SeasonEpisodeIDs(ctx, seriesID, season)
+	if err != nil || len(ids) > 0 || !newlyAdded {
+		return ids, err
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	backoffs := []time.Duration{150 * time.Millisecond, 250 * time.Millisecond, 350 * time.Millisecond}
+	attempt := 0
+	for time.Now().Before(deadline) {
+		wait := 500 * time.Millisecond
+		if attempt < len(backoffs) {
+			wait = backoffs[attempt]
+		}
+		attempt++
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+		ids, err = client.SeasonEpisodeIDs(ctx, seriesID, season)
+		if err != nil || len(ids) > 0 {
+			return ids, err
 		}
 	}
 	return nil, nil
