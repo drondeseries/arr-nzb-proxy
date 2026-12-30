@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -389,5 +390,69 @@ func TestBucketsPreserveOver10kEventsIn24h(t *testing.T) {
 	snap := st.StatsSnapshot()
 	if snap.Summary24h.Searches != 10500 {
 		t.Fatalf("expected all 10500 searches retained in 24h buckets, got %d", snap.Summary24h.Searches)
+	}
+}
+
+func TestLegacySnapshotMigrationAndLegacyWALCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Minute)
+
+	// Write a legacy pre-bucket state.json containing statEvents and no legacyWalDone flag.
+	legacy := map[string]any{
+		"tokens":          map[string]any{},
+		"proxyAddedItems": map[string]any{},
+		"indexerStats": map[string]any{
+			"radarr|1|IndexerA": map[string]any{
+				"source":      "radarr",
+				"indexerId":   1,
+				"indexerName": "IndexerA",
+				"grabs":       1,
+			},
+		},
+		"statEvents": []map[string]any{
+			{
+				"time":        now.Format(time.RFC3339),
+				"kind":        "grab",
+				"source":      "radarr",
+				"indexerId":   1,
+				"indexerName": "IndexerA",
+				"count":       1,
+				"title":       "Legacy.Movie",
+			},
+		},
+	}
+	raw, _ := json.Marshal(legacy)
+	if err := os.WriteFile(filepath.Join(dir, stateFileName), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.now = func() time.Time { return now }
+	snap := st.StatsSnapshot()
+	if snap.SummaryAllTime.Grabs != 1 || snap.Summary24h.Grabs != 1 || len(snap.RecentGrabs) != 1 {
+		t.Fatalf("legacy statEvents migration failed: allTime=%+v last24h=%+v recents=%+v", snap.SummaryAllTime, snap.Summary24h, snap.RecentGrabs)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate crash leaving a legacy seq==0 WAL file alongside the upgraded snapshot.
+	legacyWAL := `{"op":"stat","stat":{"time":"` + now.Format(time.RFC3339) + `","kind":"grab","source":"radarr","indexerId":1,"indexerName":"IndexerA","count":1,"title":"Legacy.Movie"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, walFileName), []byte(legacyWAL), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	st2.now = func() time.Time { return now }
+	snap2 := st2.StatsSnapshot()
+	if snap2.SummaryAllTime.Grabs != 1 || snap2.Summary24h.Grabs != 1 {
+		t.Fatalf("expected legacy WAL skipped after legacyWalDone=true, got allTime=%+v last24h=%+v", snap2.SummaryAllTime, snap2.Summary24h)
 	}
 }

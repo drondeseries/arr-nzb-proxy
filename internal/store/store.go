@@ -32,7 +32,7 @@ const (
 	StatFailure  = "failure"
 
 	maxRecentGrabs = 200
-	statBucketSize = 15 * time.Minute
+	statBucketSize = time.Minute
 	statWindow     = 24 * time.Hour
 
 	// MaxTokens bounds the number of persisted release tokens.
@@ -190,11 +190,14 @@ type StatsSnapshot struct {
 
 type persistedState struct {
 	WALSeq          uint64                   `json:"walSeq,omitempty"`
+	LegacyWALDone   bool                     `json:"legacyWalDone,omitempty"`
 	Tokens          map[string]ReleaseToken  `json:"tokens"`
 	ProxyAddedItems map[string]time.Time     `json:"proxyAddedItems"`
 	IndexerStats    map[string]IndexerTotals `json:"indexerStats,omitempty"`
 	StatBuckets     []StatBucket             `json:"statBuckets,omitempty"`
 	RecentGrabs     []RecentGrab             `json:"recentGrabs,omitempty"`
+	// Read-only legacy migration field from pre-bucket snapshots.
+	StatEvents []StatEvent `json:"statEvents,omitempty"`
 }
 
 type walEntry struct {
@@ -220,6 +223,7 @@ type Store struct {
 	rssOrder        []string
 	pendingWAL      []walEntry
 	snapshotSeq     uint64
+	legacyWALDone   bool
 	nextSeq         uint64
 
 	flushMu      sync.Mutex
@@ -300,7 +304,14 @@ func (s *Store) load() error {
 		if len(st.RecentGrabs) > 0 {
 			s.recentGrabs = st.RecentGrabs
 		}
+		if len(st.StatEvents) > 0 {
+			for _, ev := range st.StatEvents {
+				s.ingestStatWindowOnlyLocked(ev)
+			}
+			s.needSnapshot = true
+		}
 		s.snapshotSeq = st.WALSeq
+		s.legacyWALDone = st.LegacyWALDone
 		s.nextSeq = st.WALSeq
 	}
 
@@ -357,8 +368,9 @@ func (s *Store) replayWAL() error {
 			if entry.Seq > s.nextSeq {
 				s.nextSeq = entry.Seq
 			}
-			// Skip records already committed in the loaded snapshot checkpoint.
-			if entry.Seq > 0 && entry.Seq <= s.snapshotSeq {
+			// Skip records already committed in the loaded snapshot checkpoint
+			// (including pre-upgrade seq==0 records once legacyWalDone is set).
+			if (entry.Seq == 0 && s.legacyWALDone) || (entry.Seq > 0 && entry.Seq <= s.snapshotSeq) {
 				if readErr != nil {
 					if errors.Is(readErr, io.EOF) {
 						break
@@ -917,6 +929,7 @@ func (s *Store) compactLocked() error {
 	walSeq := s.nextSeq
 	st := persistedState{
 		WALSeq:          walSeq,
+		LegacyWALDone:   true,
 		Tokens:          make(map[string]ReleaseToken, len(s.tokens)),
 		ProxyAddedItems: make(map[string]time.Time, len(s.proxyAddedItems)),
 		IndexerStats:    make(map[string]IndexerTotals, len(s.indexerStats)),
@@ -983,6 +996,7 @@ func (s *Store) compactLocked() error {
 		return s.lastErr
 	}
 	s.snapshotSeq = walSeq
+	s.legacyWALDone = true
 	if err := os.Remove(s.walPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		s.lastErr = fmt.Errorf("remove wal file: %w", err)
 		return s.lastErr
@@ -1095,11 +1109,49 @@ func (s *Store) applyStatLocked(ev StatEvent) {
 	s.statBuckets[bk] = bw
 }
 
+func (s *Store) ingestStatWindowOnlyLocked(ev StatEvent) {
+	if s.statBuckets == nil {
+		s.statBuckets = make(map[bucketKey]WindowTotals)
+	}
+	if ev.Count <= 0 {
+		ev.Count = 1
+	}
+	name := normalizeIndexerName(ev.IndexerID, ev.IndexerName)
+	bUnix := ev.Time.UTC().Truncate(statBucketSize).Unix()
+	bk := bucketKey{bucketUnix: bUnix, source: ev.Source, indexerID: ev.IndexerID, indexerName: name}
+	bw := s.statBuckets[bk]
+	switch ev.Kind {
+	case StatSearch:
+		bw.Searches++
+		bw.SearchResults += ev.Count
+	case StatRSS:
+		bw.RSSReleases += ev.Count
+	case StatGrab:
+		bw.Grabs += ev.Count
+		s.recentGrabs = append(s.recentGrabs, RecentGrab{
+			Time: ev.Time, Kind: ev.Kind, Source: ev.Source,
+			IndexerID: ev.IndexerID, IndexerName: name, Title: ev.Title,
+		})
+	case StatCacheHit:
+		bw.CacheHits += ev.Count
+		s.recentGrabs = append(s.recentGrabs, RecentGrab{
+			Time: ev.Time, Kind: ev.Kind, Source: ev.Source,
+			IndexerID: ev.IndexerID, IndexerName: name, Title: ev.Title,
+		})
+	case StatFailure:
+		bw.Failures += ev.Count
+		s.recentGrabs = append(s.recentGrabs, RecentGrab{
+			Time: ev.Time, Kind: ev.Kind, Source: ev.Source,
+			IndexerID: ev.IndexerID, IndexerName: name, Title: ev.Title,
+		})
+	}
+	s.statBuckets[bk] = bw
+}
+
 func (s *Store) pruneStatsLocked() {
 	cutoff := s.now().UTC().Add(-statWindow)
 	for bk := range s.statBuckets {
-		bucketEnd := time.Unix(bk.bucketUnix, 0).UTC().Add(statBucketSize)
-		if !bucketEnd.After(cutoff) {
+		if time.Unix(bk.bucketUnix, 0).UTC().Before(cutoff) {
 			delete(s.statBuckets, bk)
 		}
 	}
@@ -1129,8 +1181,7 @@ func (s *Store) StatsSnapshot() StatsSnapshot {
 	winByKey := make(map[string]WindowTotals, len(s.indexerStats))
 
 	for bk, counts := range s.statBuckets {
-		bucketEnd := time.Unix(bk.bucketUnix, 0).UTC().Add(statBucketSize)
-		if !bucketEnd.After(cutoff) {
+		if time.Unix(bk.bucketUnix, 0).UTC().Before(cutoff) {
 			continue
 		}
 		key := statKey(bk.source, bk.indexerID, bk.indexerName)

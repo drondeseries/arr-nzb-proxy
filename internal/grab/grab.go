@@ -78,9 +78,10 @@ type Stats struct {
 }
 
 type itemMonitorState struct {
-	mu     sync.Mutex
-	refs   int
-	epRefs map[int]int
+	lock   chan struct{} // buffered cap 1; allows context-aware wait
+	users  int           // active holders + waiters
+	refs   int           // active Arr monitor refcount
+	epRefs map[int]int   // active per-episode Arr monitor refcount
 }
 
 // Coordinator manages NZB grabs through Sonarr/Radarr, deduplicating
@@ -177,18 +178,47 @@ func (c *Coordinator) acquireTitleGate(ctx context.Context, normTitle string) (f
 	}
 }
 
-func (c *Coordinator) getItemMonitor(key string) *itemMonitorState {
+func (c *Coordinator) acquireItemMonitor(ctx context.Context, key string) (*itemMonitorState, func(), error) {
 	c.monitorMu.Lock()
-	defer c.monitorMu.Unlock()
 	if c.itemMonitors == nil {
 		c.itemMonitors = make(map[string]*itemMonitorState)
 	}
 	st, ok := c.itemMonitors[key]
 	if !ok {
-		st = &itemMonitorState{epRefs: make(map[int]int)}
+		st = &itemMonitorState{
+			lock:   make(chan struct{}, 1),
+			epRefs: make(map[int]int),
+		}
 		c.itemMonitors[key] = st
 	}
-	return st
+	st.users++
+	c.monitorMu.Unlock()
+
+	select {
+	case st.lock <- struct{}{}:
+	case <-ctx.Done():
+		c.monitorMu.Lock()
+		st.users--
+		if st.users == 0 && st.refs == 0 && len(st.epRefs) == 0 {
+			delete(c.itemMonitors, key)
+		}
+		c.monitorMu.Unlock()
+		return nil, nil, ctx.Err()
+	}
+
+	var once sync.Once
+	unlock := func() {
+		once.Do(func() {
+			<-st.lock
+			c.monitorMu.Lock()
+			st.users--
+			if st.users == 0 && st.refs == 0 && len(st.epRefs) == 0 {
+				delete(c.itemMonitors, key)
+			}
+			c.monitorMu.Unlock()
+		})
+	}
+	return st, unlock, nil
 }
 
 // WaitRestores waits for any background temporary-monitor restores to finish.
@@ -530,12 +560,14 @@ func (c *Coordinator) acquireTemporaryMonitor(ctx context.Context, client *arr.C
 		}
 	}
 	itemKey := fmt.Sprintf("%s:%d", tok.Source, tok.ArrItemID)
-	st := c.getItemMonitor(itemKey)
 
 	switch tok.Source {
 	case store.SourceRadarr:
-		st.mu.Lock()
-		defer st.mu.Unlock()
+		st, unlock, err := c.acquireItemMonitor(ctx, itemKey)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
 
 		state, err := client.GetMovieState(ctx, tok.ArrItemID)
 		if err != nil || state == nil ||
@@ -557,16 +589,20 @@ func (c *Coordinator) acquireTemporaryMonitor(ctx context.Context, client *arr.C
 		var once sync.Once
 		return func() {
 			once.Do(func() {
-				st.mu.Lock()
-				defer st.mu.Unlock()
+				rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				st, unlockRestore, err := c.acquireItemMonitor(rCtx, itemKey)
+				if err != nil {
+					c.log.Warn("failed acquiring radarr monitor lock for restore", "movieId", tok.ArrItemID, "err", err)
+					return
+				}
+				defer unlockRestore()
 				if st.refs > 0 {
 					st.refs--
 				}
 				if st.refs != 0 {
 					return
 				}
-				rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
 				if err := client.SetMovieMonitored(rCtx, tok.ArrItemID, false); err != nil {
 					c.log.Warn("failed restoring radarr movie monitored=false", "movieId", tok.ArrItemID, "err", err)
 				}
@@ -583,8 +619,11 @@ func (c *Coordinator) acquireTemporaryMonitor(ctx context.Context, client *arr.C
 			}
 		}
 
-		st.mu.Lock()
-		defer st.mu.Unlock()
+		st, unlock, err := c.acquireItemMonitor(ctx, itemKey)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
 
 		state, err := client.GetSeriesState(ctx, tok.ArrItemID)
 		if err != nil || state == nil ||
@@ -637,11 +676,14 @@ func (c *Coordinator) acquireTemporaryMonitor(ctx context.Context, client *arr.C
 		var once sync.Once
 		return func() {
 			once.Do(func() {
-				st.mu.Lock()
-				defer st.mu.Unlock()
-
 				rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
+				st, unlockRestore, err := c.acquireItemMonitor(rCtx, itemKey)
+				if err != nil {
+					c.log.Warn("failed acquiring sonarr monitor lock for restore", "seriesId", tok.ArrItemID, "err", err)
+					return
+				}
+				defer unlockRestore()
 
 				var toDisable []int
 				for _, id := range heldEps {
@@ -677,11 +719,12 @@ func grabTarget(tok store.ReleaseToken) arr.GrabTarget {
 	case store.SourceRadarr:
 		return arr.GrabTarget{MovieID: tok.ArrItemID}
 	case store.SourceSonarr:
+		// Do not send a season-only override for an unresolved single episode.
 		return arr.GrabTarget{
 			SeriesID:     tok.ArrItemID,
 			EpisodeID:    tok.ArrEpisodeID,
 			SeasonNumber: tok.Season,
-			HasSeason:    tok.HasSeason || tok.FullSeason || tok.Season > 0,
+			HasSeason:    tok.Episode == 0 && (tok.FullSeason || tok.HasSeason || tok.Season > 0),
 		}
 	default:
 		return arr.GrabTarget{}

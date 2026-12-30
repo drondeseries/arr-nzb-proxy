@@ -1018,3 +1018,46 @@ func TestSingleEpisodeWithoutArrEpisodeIDDoesNotTargetWholeSeason(t *testing.T) 
 		t.Fatalf("expected single episodeId=105 len=1, got episodeId=%v len=%d", gotEpisodeID, gotEpisodeIDsLen)
 	}
 }
+
+func TestUnresolvedSingleEpisodeSuppressesSeasonOverride(t *testing.T) {
+	tok := store.ReleaseToken{
+		Source:       store.SourceSonarr,
+		ArrItemID:    5,
+		ArrEpisodeID: 0,
+		Season:       2,
+		HasSeason:    true,
+		Episode:      3,
+	}
+	target := grabTarget(tok)
+	if target.HasSeason {
+		t.Fatalf("expected HasSeason=false for unresolved single episode, got %+v", target)
+	}
+}
+
+func TestAcquireItemMonitorHonorsContextAndReleasesIdle(t *testing.T) {
+	cfg := config.Defaults()
+	coord := NewCoordinator(cfg, nil, nil, nil, nil)
+
+	_, unlock1, err := coord.acquireItemMonitor(context.Background(), "radarr:99")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, _, err := coord.acquireItemMonitor(ctx, "radarr:99"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+	if time.Since(start) > 250*time.Millisecond {
+		t.Fatalf("lock wait ignored context deadline: %v", time.Since(start))
+	}
+
+	unlock1()
+	coord.monitorMu.Lock()
+	remaining := len(coord.itemMonitors)
+	coord.monitorMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected idle item monitor entry removed, remaining=%d", remaining)
+	}
+}
