@@ -1066,6 +1066,7 @@ func TestLegacyHistoryOnlyTokenHitsCanonicalNZBCache(t *testing.T) {
 	dir := t.TempDir()
 	liveTok := store.ComputeToken(store.SourceSonarr, 1, "canon-guid")
 	legacyTok := store.ComputeToken(store.SourceSonarr, 0, "canon-guid")
+	now := time.Now().UTC()
 	state := map[string]any{
 		"tokens": map[string]any{
 			liveTok: map[string]any{
@@ -1076,6 +1077,7 @@ func TestLegacyHistoryOnlyTokenHitsCanonicalNZBCache(t *testing.T) {
 				"indexerName": "IndexerA",
 				"title":       "Cached.Show.S01E01.1080p",
 				"historyOnly": false,
+				"seenAt":      now,
 			},
 			legacyTok: map[string]any{
 				"token":       legacyTok,
@@ -1085,6 +1087,7 @@ func TestLegacyHistoryOnlyTokenHitsCanonicalNZBCache(t *testing.T) {
 				"indexerName": "IndexerA",
 				"title":       "Cached.Show.S01E01.1080p",
 				"historyOnly": true,
+				"seenAt":      now,
 			},
 		},
 		"proxyAddedItems": map[string]any{},
